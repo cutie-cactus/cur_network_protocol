@@ -62,7 +62,7 @@ bench_one obfuscated
 # column выравнивает таблицу по символам (printf считал бы байты, а русская
 # буква в UTF-8 занимает два байта).
 {
-	echo "Замер: $(date '+%F %T'), iperf3 TCP, медиана $RUNS прогонов по $DURATION с, MTU туннеля $WG_MTU, добивка $JMIN..$JMAX"
+	echo "Замер: $(date '+%F %T'), iperf3 TCP, медиана $RUNS прогонов по $DURATION с, MTU туннеля $WG_MTU, правило 0 = $RULE0, смена правила каждые $CHANGE_INTERVAL"
 	printf '%s' "$rows" | column -t -s '|'
 } | tee "$out"
 give_back "$CAPTURES"

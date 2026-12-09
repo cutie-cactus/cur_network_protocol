@@ -1,25 +1,31 @@
 #!/usr/bin/env bash
-# bulk-check.sh — проверка утверждений документации на БОЛЬШОМ объёме трафика.
-# Короткий дамп из 14 пакетов (after.pcap) показывает картину, но не статистику.
-# Здесь через туннель с обёрткой прогоняются:
-#   1) ping всех размеров от 0 до максимума — на проводе побывают пакеты всех длин;
+# bulk-check.sh — проверка протокола на БОЛЬШОМ объёме трафика и при частой
+# смене правил. Короткий дамп after.pcap показывает картину, но не статистику.
+# Через туннель абонента A прогоняются:
+#   1) ping всех размеров от 0 до максимума — на проводе побывают пакеты всех
+#      длин, и каждый должен пройти без фрагментации (MTU, SPEC, раздел 9);
 #   2) iperf3 TCP в обе стороны — сотни тысяч пакетов максимального размера.
-# Всё пишется в дамп целиком (Р-15), затем tshark (консольный Wireshark) отвечает:
-#   - опознал ли Wireshark хоть один пакет как WireGuard (Р-6) и соблюдается ли
-#     правило Р-6 на пакетах «опасной» длины 148 и 92 байта;
-#   - как распределён остаток длины пакета от деления на 16 (Р-7);
-#   - как выглядит «плато» длин у пакетов максимального размера (Р-7, «Ограничения»);
-#   - какими чужими именами Wireshark подписывает случайные данные (Р-19).
+# Всё это время абонент A меняет правило раз в секунду по команде (SIGUSR1),
+# так что трафик идёт через многие из 18 комбинаций и через сами переходы.
+# Дамп пишется целиком (Р-15), затем tshark отвечает:
+#   - опознал ли Wireshark без диссектора хоть один пакет как WireGuard;
+#   - с диссектором: сколько было смен правил и все ли пакеты ДАННЫЕ
+#     распаковались в WireGuard (ни одного «незнакомого правила»);
+#   - сколько пакетов выбросили сами прокси (из их итоговой статистики).
 # Дамп большой (сотни мегабайт), поэтому лежит в run/ и после анализа удаляется;
 # сводка сохраняется в captures/bulk.txt.
-# Запуск: sudo scripts/bulk-check.sh     (~1 минута)
+# Запуск: sudo scripts/bulk-check.sh     (~1–2 минуты)
 #   DURATION=8 — секунд iperf3 в каждую сторону; RATE=200M — его скорость;
-#   KEEP=1 — не удалять дамп run/bulk.pcap.
+#   KEEP=1 — не удалять дамп run/bulk.pcap;
+#   scripts/bulk-check.sh --analyze — только разобрать оставленный дамп заново
+#   (root не нужен).
 source "$(dirname "$0")/common.sh"
-need_root
 for tool in iperf3 tshark; do
 	command -v "$tool" >/dev/null || die "нет $tool"
 done
+analyze_only=
+[[ ${1:-} == --analyze ]] && analyze_only=1
+[[ -n $analyze_only ]] || need_root
 
 DURATION=${DURATION:-8}
 RATE=${RATE:-200M}
@@ -29,113 +35,84 @@ out="$CAPTURES/bulk.txt"
 # минус 20 (IPv4) и 8 (ICMP).
 max_ping=$((WG_MTU - 28))
 
-"$ROOT/scripts/setup-netns.sh" >/dev/null
-"$ROOT/scripts/up-obfuscated.sh" -q >/dev/null # -q: без построчного лога, он тут не нужен
+lost="?"
+if [[ -z $analyze_only ]]; then
+	"$ROOT/scripts/setup-netns.sh" >/dev/null
+	"$ROOT/scripts/up-obfuscated.sh" -q --only-a >/dev/null # -q: без строки лога на каждый пакет
 
-say "пишу дамп: tcpdump на $VETH_A -> $pcap"
-# -B 65536 — буфер ядра для tcpdump 64 МБ вместо 2 МБ по умолчанию. При потоке
-# в десятки тысяч пакетов в секунду маленький буфер переполняется, и ядро
-# молча теряет часть пакетов для дампа (самому трафику это не мешает).
-start_capture "$pcap" -B 65536
-trap 'kill "$TCPDUMP_PID" 2>/dev/null || true' EXIT
+	say "пишу дамп: tcpdump на $BR -> $pcap"
+	# -B 65536 — буфер ядра для tcpdump 64 МБ вместо 2 МБ по умолчанию: при
+	# десятках тысяч пакетов в секунду маленький буфер переполняется, и ядро молча
+	# теряет часть пакетов для дампа (самому трафику это не мешает).
+	start_capture "$pcap" -B 65536
 
-say "ping всех размеров 0..$max_ping байт (по одному пакету)"
-for size in $(seq 0 "$max_ping"); do
-	# -M do — запретить фрагментацию внутри туннеля: пакет либо проходит целиком,
-	# либо ping падает, и мы узнаём, что MTU посчитан неверно.
-	ns_a ping -c 1 -W 1 -q -M do -s "$size" "$TUN_B" >/dev/null || die "ping размера $size не прошёл"
-done
+	# Смена правила раз в секунду, пока идёт трафик.
+	(while true; do
+		sleep 1
+		change_rule a 2>/dev/null || exit 0
+	done) &
+	changer=$!
+	trap 'kill "$changer" "$TCPDUMP_PID" 2>/dev/null || true' EXIT
 
-say "iperf3 TCP: $DURATION с в каждую сторону, не быстрее $RATE бит/с"
-# Скорость ограничена (-b), чтобы tcpdump успевал записывать: без ограничения
-# дамп рос бы на сотню мегабайт в секунду. Сколько пакетов ядро всё же не
-# успело отдать tcpdump, он печатает сам — это число попадает в сводку.
-iperf_run -t "$DURATION" -b "$RATE" >/dev/null
-iperf_run -t "$DURATION" -b "$RATE" -R >/dev/null
+	say "ping всех размеров 0..$max_ping байт (по одному пакету)"
+	for size in $(seq 0 "$max_ping"); do
+		# -M do — запретить фрагментацию внутри туннеля: пакет либо проходит целиком,
+		# либо ping падает, и мы узнаём, что MTU посчитан неверно.
+		ns_a ping -c 1 -W 1 -q -M do -s "$size" "$TUN_B" >/dev/null || die "ping размера $size не прошёл"
+	done
 
-stop_capture
-trap - EXIT
-# tcpdump при остановке пишет в свой лог строку «N packets dropped by kernel».
-lost=$(awk '/dropped by kernel/ {print $1}' "$RUN/tcpdump.log")
-"$ROOT/scripts/teardown.sh" >/dev/null
-give_back "$RUN"
+	say "iperf3 TCP: $DURATION с в каждую сторону, не быстрее $RATE бит/с"
+	# Скорость ограничена (-b), чтобы tcpdump успевал записывать.
+	iperf_run -t "$DURATION" -b "$RATE" >/dev/null
+	iperf_run -t "$DURATION" -b "$RATE" -R >/dev/null
 
-# tshark_user (common.sh) — tshark от имени пользователя, вызвавшего sudo.
-ts() { tshark_user -r "$pcap" "$@"; }
+	kill "$changer"
+	stop_capture
+	trap - EXIT
+	lost=$(awk '/dropped by kernel/ {print $1}' "$RUN/tcpdump.log")
+	"$ROOT/scripts/teardown.sh" >/dev/null # прокси при остановке пишут итоговую статистику
+	give_back "$RUN"
+	echo "$lost" >"$RUN/bulk-lost.txt" # для повторного разбора (--analyze)
+fi
+[[ -r $pcap ]] || die "нет дампа $pcap (он остаётся только с KEEP=1)"
+lost=$(cat "$RUN/bulk-lost.txt" 2>/dev/null || echo "?")
 
+ts() { tshark_user --disable-protocol obfs -r "$pcap" "$@"; } # без диссектора (как в analyze.sh)
+tso() { tshark_user -X lua_script:"$LUA" -r "$pcap" "$@"; }
 say "разбираю дамп tshark (это самая долгая часть)"
-fields=$(mktemp)
-trap 'rm -f "$fields"' EXIT
-# Один проход по дампу: на каждый UDP-пакет — как Wireshark назвал протокол и
-# длина UDP (заголовок 8 байт + нагрузка).
-ts -Y udp -T fields -e _ws.col.protocol -e udp.length >"$fields"
-# Второй проход: сколько пакетов начинается с байта 1..4 (тип сообщения WireGuard).
-first_byte=$(ts -Y 'udp.payload[0] >= 1 && udp.payload[0] <= 4' | wc -l)
-# Правило Р-6 на деле. Пакет длиной ровно 148 байт с первым байтом 1 Wireshark
-# принял бы за Handshake Initiation, длиной ровно 92 с первым байтом 2 — за
-# Handshake Response. Считаем, сколько в дампе пакетов такой длины и сколько
-# из них начинается с «опасного» байта (должно быть 0; без правила — каждый 256-й).
-# udp.length включает 8 байт заголовка UDP: 156 = 148 + 8, 100 = 92 + 8.
-len148=$(ts -Y 'udp.length == 156' | wc -l)
-len148_type1=$(ts -Y 'udp.length == 156 && udp.payload[0] == 1' | wc -l)
-len92=$(ts -Y 'udp.length == 100' | wc -l)
-len92_type2=$(ts -Y 'udp.length == 100 && udp.payload[0] == 2' | wc -l)
-
 {
-	echo "Проверка на большом объёме: $(date '+%F %T'), ping 0..$max_ping + iperf3 TCP $DURATION с в каждую сторону (до $RATE бит/с), MTU туннеля $WG_MTU, добивка $JMIN..$JMAX"
+	echo "Проверка на большом объёме: $(date '+%F %T'), ping 0..$max_ping + iperf3 TCP $DURATION с в каждую сторону (до $RATE бит/с), MTU туннеля $WG_MTU, смена правила раз в секунду"
 	echo "  пакетов, которые ядро не успело отдать tcpdump (в дамп не попали): ${lost:-?}"
-	awk -F'\t' -v first_byte="$first_byte" \
-		-v len148="$len148" -v len148_type1="$len148_type1" -v len92="$len92" -v len92_type2="$len92_type2" \
-		-v wg_max=$((WG_MTU + 32)) -v fixed=49 -v jmin="$JMIN" -v jmax="$JMAX" '
-		{
-			total++
-			proto[$1]++
-			len = $2 - 8        # длина UDP-нагрузки = пакет обёртки
-			rem[len % 16]++
-			# «Плато»: пакеты WireGuard максимального размера (MTU + 32) с добивкой.
-			if (len >= fixed + wg_max + jmin && len <= fixed + wg_max + jmax) {
-				plateau++
-				hist[len]++
-			}
-		}
-		END {
-			printf "  всего UDP-пакетов: %d\n", total
-			printf "  как Wireshark опознал протокол (колонка Protocol):\n"
-			# В имени протокола бывает пробел («MPEG TS»), поэтому столбцы для
-			# sort разделяем табуляцией (-t), а не пробелами.
-			sorter = "sort -t \"\t\" -k2 -rn"
-			for (p in proto) printf "    %-12s\t%d\n", p, proto[p] | sorter
-			close(sorter)
-			printf "  опознано как WireGuard: %d\n", proto["WireGuard"] + 0
-			printf "  пакетов с первым байтом 1..4: %d (%.2f %%; у случайного байта — 4/256 = 1.56 %%)\n", first_byte, 100 * first_byte / total
-			printf "  пакетов длиной ровно 148 байт: %d, из них с первым байтом 1: %d (без правила Р-6 ожидалось бы ~%.0f)\n", len148, len148_type1, len148 / 256
-			printf "  пакетов длиной ровно 92 байта: %d, из них с первым байтом 2: %d (без правила Р-6 ожидалось бы ~%.0f)\n", len92, len92_type2, len92 / 256
-			# Длину 92 на проводе даёт только keepalive (32 + 49 + добивка 11), а ping
-			# и iperf3 его не порождают. Этот случай проверяет тест
-			# TestWrapAvoidsWireGuardLookalike.
-			if (len92 == 0) printf "    (таких пакетов в этом трафике нет: длину 92 даёт только keepalive; случай проверяет go test)\n"
-			printf "  остаток длины пакета от деления на 16 (у равномерного — по %.2f %%):\n", 100 / 16
-			min = total; max = 0
-			for (r = 0; r < 16; r++) {
-				printf "    %2d: %6d  %.2f %%\n", r, rem[r], 100 * rem[r] / total
-				if (rem[r] < min) min = rem[r]
-				if (rem[r] > max) max = rem[r]
-			}
-			printf "    самый частый остаток встречается в %.3f раза чаще самого редкого\n", max / min
-			lo = fixed + wg_max + jmin; hi = fixed + wg_max + jmax
-			printf "  плато: пакетов длиной %d..%d байт — %d (%.1f %% всех)\n", lo, hi, plateau, 100 * plateau / total
-			min = plateau; max = 0
-			for (l = lo; l <= hi; l++) {
-				if (hist[l] < min) min = hist[l]
-				if (hist[l] > max) max = hist[l]
-			}
-			printf "    на каждую из %d длин приходится от %d до %d пакетов (в среднем %.0f)\n", hi - lo + 1, min, max, plateau / (hi - lo + 1)
-		}' "$fields"
-	echo "  IP-фрагментов в дампе: $(ts -Y 'ip.flags.mf == 1 || ip.frag_offset > 0' | wc -l)"
+	echo "  без диссектора obfs — как Wireshark опознал протокол (колонка Protocol):"
+	ts -Y udp -T fields -e _ws.col.protocol | sort | uniq -c | sort -rn | awk '{printf "    %-12s %d\n", $2, $1}'
+	echo "  опознано как WireGuard: $(ts -Y wg | wc -l)"
+	echo "  IP-фрагментов: $(ts -Y 'ip.flags.mf == 1 || ip.frag_offset > 0' | wc -l)"
+	# Wireshark не запускает скрипты Lua от root (под sudo tshark_user
+	# запускает tshark от имени пользователя, а под настоящим root — нет).
+	if [[ $EUID -eq 0 && -z ${SUDO_USER:-} ]]; then
+		echo "  с диссектором obfs: пропущено — от root диссектор Lua не загружается; повтори scripts/bulk-check.sh --analyze от пользователя (нужен KEEP=1)"
+	else
+	# Один проход с диссектором: тип, правило, распакован ли, длина.
+	tso -Y obfs -T fields -e obfs.type -e obfs.used_rule -e obfs.wg_type -e udp.length |
+		awk -F'\t' '
+			{ n++; type[$1]++ }
+			# В поле правила — «№3 = З2 М3 Р»; разные правила считаем без номера.
+			$1 == 0 { data++; if ($3 != "") ok++; else bad++; r = $2; sub(/^[^=]*= /, "", r); rules[r]++ }
+			$1 == 0 && $2 ~ /М3/ { m3++; if (($4 - 8) % 64 == 0) m3ok++ }
+			END {
+				printf "  с диссектором obfs: пакетов %d\n", n
+				printf "    СМЕНА: %d, ПРИНЯТО: %d, ОТКАЗ: %d, СБРОС: %d\n", type[1], type[2], type[3], type[4]
+				printf "    ДАННЫЕ: %d, распаковано в WireGuard: %d, не распаковано: %d\n", data, ok, bad
+				printf "    разных правил, которыми упакованы ДАННЫЕ: %d из 18\n", length(rules)
+				printf "    ДАННЫЕ с мусором М3: %d, из них длиной, кратной 64: %d\n", m3, m3ok
+			}'
+	fi
+	echo "  итог прокси (выброшенные пакеты — из их статистики при остановке):"
+	grep -h "остановлен" "$RUN/server.log" "$RUN/client-a.log" | sed 's/^/    /'
 } | tee "$out"
 give_back "$CAPTURES"
 
-if [[ ${KEEP:-} == 1 ]]; then
+if [[ ${KEEP:-} == 1 || -n $analyze_only ]]; then
 	say "дамп оставлен: $pcap ($(du -h "$pcap" | cut -f1))"
 else
 	rm -f "$pcap"

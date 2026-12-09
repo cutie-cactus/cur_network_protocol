@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# capture-baseline.sh — дамп «до»: чистый WireGuard без обёртки.
-# Пересоздаёт стенд, поднимает baseline, пишет captures/before.pcap,
-# пока идёт ping через туннель. Стенд после этого остаётся поднятым.
-# Запуск: sudo scripts/capture-baseline.sh   (число пингов: PING_COUNT=10)
+# capture-baseline.sh — дамп «до»: WireGuard без обёртки, ping от обоих
+# абонентов. Результат: captures/before.pcap
+# Запуск: sudo scripts/capture-baseline.sh
 source "$(dirname "$0")/common.sh"
 need_root
 
