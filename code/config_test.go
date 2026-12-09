@@ -107,10 +107,10 @@ AllowedIPs = 10.100.0.2/32
 
 // Предел MTU из SPEC, раздел 9.
 func TestMaxTunnelMTU(t *testing.T) {
-	if got := maxTunnelMTU(ethernetMTU, ipv4HeaderLen); got != 1350 {
-		t.Fatalf("IPv4: %d, в SPEC 1350", got)
+	if got := maxTunnelMTU(ethernetMTU, ipv4HeaderLen); got != 1327 {
+		t.Fatalf("IPv4: %d, в SPEC 1327", got)
 	}
-	if got := maxTunnelMTU(ethernetMTU, ipv6HeaderLen); got != 1330 {
-		t.Fatalf("IPv6: %d, в SPEC 1330", got)
+	if got := maxTunnelMTU(ethernetMTU, ipv6HeaderLen); got != 1307 {
+		t.Fatalf("IPv6: %d, в SPEC 1307", got)
 	}
 }

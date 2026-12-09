@@ -39,7 +39,7 @@ close_wg_ports
 
 # Старые логи удаляем заранее: ниже ждём строку «старт», и она не должна
 # найтись в логе прошлого запуска.
-rm -f "$RUN/server.log" "$RUN/client-a.log" "$RUN/client-c.log"
+rm -f "$RUN/server.log" "$RUN/client-a.log" "$RUN/client-c.log" "$KEYLOG"
 
 say "запускаю server-proxy в $NS_B: $IP_B:$SERVER_PORT -> WireGuard 127.0.0.1:$WG_PORT_B"
 start_server_proxy "$verbose"

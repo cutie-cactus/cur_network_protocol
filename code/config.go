@@ -81,6 +81,7 @@ type ProxyConfig struct {
 	ChangeInterval  time.Duration // client: как часто менять правило
 	Allow           allowSet      // server: какие стратегии разрешены
 	SessionTimeout  time.Duration // server: через сколько молчания забыть сессию
+	KeyLog          string        // журнал ключей для Wireshark (необязательно, Р-34)
 }
 
 // Значения по умолчанию (SPEC, разделы 3 и 7.5).
@@ -129,12 +130,9 @@ func (c *ProxyConfig) set(it iniItem) error {
 	case "wireguard":
 		c.WireGuard = it.value
 	case "wireguard-config":
-		// Относительный путь считаем от каталога, где лежит сам конфиг:
-		// тогда пара файлов работает, откуда бы ни запустили прокси.
-		c.WireGuardConfig = it.value
-		if !filepath.IsAbs(c.WireGuardConfig) {
-			c.WireGuardConfig = filepath.Join(filepath.Dir(c.path), c.WireGuardConfig)
-		}
+		c.WireGuardConfig = c.relPath(it.value)
+	case "keylog":
+		c.KeyLog = c.relPath(it.value)
 	case "rule0":
 		c.Rule0, err = ParseRule(it.value)
 	case "change-interval":
@@ -147,6 +145,15 @@ func (c *ProxyConfig) set(it iniItem) error {
 		err = fmt.Errorf("неизвестный параметр %q", it.key)
 	}
 	return err
+}
+
+// relPath — относительный путь считаем от каталога, где лежит сам конфиг:
+// тогда файлы стенда работают, откуда бы ни запустили прокси.
+func (c *ProxyConfig) relPath(p string) string {
+	if filepath.IsAbs(p) {
+		return p
+	}
+	return filepath.Join(filepath.Dir(c.path), p)
 }
 
 // check — проверки, которые зависят от нескольких параметров сразу.

@@ -28,6 +28,7 @@ type Client struct {
 	srvConn *net.UDPConn   // для связи с сервером; не подключён, чтобы пережить смену IP (Р-20)
 	server  netip.AddrPort // адрес сервера-прокси: только туда шлём и только оттуда принимаем
 	keys    Keys           // ключи абонента (из PresharedKey)
+	keylog  *keyLog        // журнал ключей для Wireshark; nil — выключен
 	rule0   Rule           // правило 0 из конфига
 	every   time.Duration  // интервал смены правила
 	log     *logger
@@ -53,18 +54,24 @@ type clientSession struct {
 	pending     *ruleSlot // предложенное правило, ответа ещё нет
 	pendingSent time.Time // когда СМЕНА отправлена последний раз
 	// pendingSince — наибольший номер пакета сервера на момент, когда СМЕНА
-	// предложена. Ответ на неё — только пакет с номером больше (Р-31).
+	// предложена. ДАННЫЕ сервера по предложенному правилу считаются
+	// подтверждением, только если их номер больше (Р-31).
 	pendingSince uint32
+	// pendingFirst — номер пакета первой СМЕНЫ с этим предложением (повторы
+	// идут с номерами больше). ПРИНЯТО и ОТКАЗ называют номер пакета СМЕНЫ, на
+	// которую отвечают: ответ на текущее предложение — номер не меньше этого (Р-36).
+	pendingFirst uint32
 	maxServerSeq uint32 // наибольший номер обработанного пакета сервера
 
 	lastChange time.Time // когда правило последний раз сменилось (или сервер отказал)
 	traffic    bool      // были ли ДАННЫЕ после последней смены
+	wanted     bool      // команда «сменить сейчас» ждёт, пока старое правило перестанет приниматься
 }
 
-func NewClient(wgConn, srvConn *net.UDPConn, server netip.AddrPort, keys Keys, rule0 Rule, every time.Duration, l *logger) *Client {
+func NewClient(wgConn, srvConn *net.UDPConn, server netip.AddrPort, keys Keys, rule0 Rule, every time.Duration, kl *keyLog, l *logger) *Client {
 	return &Client{
 		wgConn: wgConn, srvConn: srvConn, server: unmap(server),
-		keys: keys, rule0: rule0, every: every, log: l,
+		keys: keys, rule0: rule0, every: every, keylog: kl, log: l,
 		changeNow: make(chan struct{}, 1),
 		done:      make(chan struct{}),
 	}
@@ -139,8 +146,9 @@ func (c *Client) fromWireGuard() {
 		}
 		s := c.s
 		s.seq++
-		h := Header{Rule: s.send.num, Session: s.id, Seq: s.seq}
-		pkt, _ := SealData(c.keys.ClientToServer, h, s.send.rule, wg) // ошибки нет: wgType уже проверен
+		slot := s.send
+		h := Header{Session: s.id, Seq: s.seq}
+		pkt, _ := SealData(c.keys.ClientToServer, h, slot.phase(), slot.rule, wg) // ошибки нет: wgType уже проверен
 		s.traffic = true
 		// Первая СМЕНА — сразу следом за первым пакетом сессии: по общему для
 		// всех правилу 0 уходит одно-два сообщения (Р-24).
@@ -152,7 +160,7 @@ func (c *Client) fromWireGuard() {
 
 		if c.sendToServer(pkt) && c.log.verbose {
 			h, _ := ParseHeader(pkt)
-			c.log.Print(packetLine("▶", wg, pkt, h))
+			c.log.Print(packetLine("▶", wg, pkt, h, slot))
 		}
 		c.sendControl(change)
 	}
@@ -161,6 +169,7 @@ func (c *Client) fromWireGuard() {
 // fromServer: пакет от сервера → проверка → ДАННЫЕ в WireGuard или служебный.
 func (c *Client) fromServer() {
 	buf := make([]byte, maxUDP)
+	scratch := make([]byte, maxUDP) // сюда расшифровываются пакеты под шифром
 	for {
 		n, from, err := c.srvConn.ReadFromUDPAddrPort(buf)
 		if err != nil {
@@ -178,23 +187,21 @@ func (c *Client) fromServer() {
 		}
 		pkt := buf[:n]
 		h, err := ParseHeader(pkt)
-		if err == nil && !Verify(c.keys.ServerToClient, pkt) {
-			err = ErrAuth
-		}
 		if err != nil {
 			c.log.drop("выброшен пакет %d байт от сервера: %v", n, err)
 			continue
 		}
-		c.handleServerPacket(pkt, h)
+		c.handleServerPacket(pkt, h, scratch)
 	}
 }
 
-// handleServerPacket — подлинный пакет от сервера (SPEC, раздел 8, клиент).
-// Время последнего пакета от сервера обновляется только после того, как пакет
+// handleServerPacket — пакет от сервера (SPEC, раздел 8, клиент). Подлинность
+// проверяется здесь: способ проверки зависит от типа и правила. Время
+// последнего пакета от сервера обновляется только после того, как пакет
 // успешно обработан: отброшенный пакет не держит сессию живой (SPEC, 8).
-func (c *Client) handleServerPacket(pkt []byte, h Header) {
+func (c *Client) handleServerPacket(pkt []byte, h Header, scratch []byte) {
 	now := time.Now()
-	body := Body(pkt, h)
+	k := c.keys.ServerToClient
 
 	c.mu.Lock()
 	s := c.s
@@ -203,24 +210,20 @@ func (c *Client) handleServerPacket(pkt []byte, h Header) {
 		c.log.drop("выброшен %v от сервера: сессия %08x не текущая", h.Type, h.Session)
 		return
 	}
-	// Ответ на текущую СМЕНУ — это пакет сервера новее всего, что клиент
-	// получил от него до того, как её отправил. Старый пакет (ПРИНЯТО, ОТКАЗ или
-	// ДАННЫЕ с тем же номером правила с прошлого круга номеров), повторённый
-	// кем-то другим, ответом не считается (Р-31).
-	answersPending := s.pending != nil && h.Rule == s.pending.num && h.Seq > s.pendingSince
 
-	switch h.Type {
-	case TypeData:
-		rule, switching, ok := c.ruleForDataLocked(h.Rule, answersPending, now)
+	if h.Type == TypeData {
+		// Номера правила в пакете нет — только фаза. По ней выбираем правило из
+		// известных: текущее, старое или предложенное (Р-33).
+		slot, switching, ok := c.ruleForDataLocked(h.Phase, h.Seq, now)
 		if !ok {
 			c.mu.Unlock()
-			c.log.drop("выброшены ДАННЫЕ по незнакомому правилу №%d", h.Rule)
+			c.log.drop("выброшены ДАННЫЕ фазы %d: к ней не подходит ни одно известное правило", h.Phase)
 			return
 		}
-		wg, err := rule.Unpack(body, h.Seq)
+		wg, err := OpenData(k, h, slot.rule, pkt, scratch)
 		if err != nil {
 			c.mu.Unlock()
-			c.log.drop("выброшены ДАННЫЕ (правило №%d): %v", h.Rule, err)
+			c.log.drop("выброшены ДАННЫЕ (правило №%d): %v", slot.num, err)
 			return
 		}
 		if switching {
@@ -231,7 +234,7 @@ func (c *Client) handleServerPacket(pkt []byte, h Header) {
 		peer := c.wgPeer
 		c.mu.Unlock()
 		if c.log.verbose {
-			c.log.Print(packetLine("◀", wg, pkt, h))
+			c.log.Print(packetLine("◀", wg, pkt, h, slot))
 		}
 		if _, err := c.wgConn.WriteToUDPAddrPort(wg, peer); err != nil {
 			c.log.drop("ошибка отправки в WireGuard %s: %v", peer, err)
@@ -240,13 +243,26 @@ func (c *Client) handleServerPacket(pkt []byte, h Header) {
 		c.log.toWG.Add(1)
 		c.log.toWGBytes.Add(uint64(len(wg)))
 		return
+	}
 
+	// Служебные пакеты всегда под шифром (Р-34).
+	body, err := OpenAEAD(k.AEAD, pkt, scratch)
+	if err != nil {
+		c.mu.Unlock()
+		c.log.drop("выброшен %v от сервера: %v", h.Type, err)
+		return
+	}
+	switch h.Type {
 	case TypeAccept, TypeReject:
-		// Ответ засчитывается, только если он на текущую СМЕНУ и в теле то же
-		// правило, что предлагали. Иначе это повтор ответа на уже завершённую
-		// смену — ничего не делаем.
-		rule, err := DecodeRule(body)
-		if err != nil || !answersPending || rule != s.pending.rule {
+		// Ответ засчитывается, только если он на текущую СМЕНУ: тот же номер
+		// правила и то же правило, а в ответе — номер пакета одной из СМЕН этого
+		// предложения (первой или повторной). Иначе это ответ на прошлую смену,
+		// в том числе повторённый кем-то другим (Р-31, Р-36). На номера пакетов
+		// самого сервера не полагаемся: после его перезапуска они начинаются
+		// заново.
+		num, rule, changeSeq, err := DecodeAnswer(body)
+		if err != nil || s.pending == nil || num != s.pending.num || rule != s.pending.rule ||
+			changeSeq < s.pendingFirst || changeSeq > s.seq {
 			break
 		}
 		c.acceptedLocked(h.Seq, now)
@@ -260,13 +276,14 @@ func (c *Client) handleServerPacket(pkt []byte, h Header) {
 		s.lastChange = now
 
 	case TypeReset:
-		// Сервер не помнит сессию (перезапущен). Начинаем новую и сразу
-		// предлагаем правило 1 — эта СМЕНА и заведёт сессию на сервере (SPEC, 7.4).
-		c.startSessionLocked(now, "сервер прислал СБРОС")
-		change := c.proposeLocked(now)
-		c.mu.Unlock()
-		c.sendControl(change)
-		return
+		// Сервер не помнит сессию (перезапущен) или стороны разошлись в
+		// правилах. Сессию забываем: следующий пакет WireGuard начнёт новую
+		// обычным путём — ДАННЫЕ №1 и сразу СМЕНА №2, из одной горутины, в
+		// таком порядке. Начинать сессию отсюда одной СМЕНОЙ нельзя: ДАННЫЕ из
+		// другой горутины могли бы обогнать её, и сервер, не узнав в них начала
+		// сессии, ответил бы новым СБРОСОМ (SPEC, 7.4; Р-36).
+		c.log.Printf("сессия %08x: сервер прислал СБРОС — забываю её, следующий пакет WireGuard начнёт новую", s.id)
+		c.s = nil
 
 	default:
 		c.log.drop("выброшен %v от сервера: такие шлёт только клиент", h.Type)
@@ -283,22 +300,26 @@ func (c *Client) acceptedLocked(seq uint32, now time.Time) {
 	s.lastRecv = now
 }
 
-// ruleForDataLocked — каким правилом распаковать ДАННЫЕ с номером правила r.
-// Принимаем текущее, старое (10 с после перехода) и предложенное, если пакет —
-// ответ на текущую СМЕНУ (answersPending): сервер уже шлёт по предложенному,
-// значит, он его принял, даже если ПРИНЯТО потерялось (SPEC, 7.3). switching —
-// после успешной распаковки надо перейти на предложенное правило.
-func (c *Client) ruleForDataLocked(r uint8, answersPending bool, now time.Time) (rule Rule, switching, ok bool) {
+// ruleForDataLocked — каким правилом распаковать ДАННЫЕ фазы phase (SPEC, 7.3):
+//   - фаза текущего правила — текущим;
+//   - фаза предложенного, и пакет новее предложения (seq) — предложенным: сервер
+//     уже шлёт по нему, значит, принял его, даже если ПРИНЯТО потерялось;
+//     switching — после успешной распаковки перейти на него;
+//   - фаза старого, пока оно ещё принимается, — старым.
+//
+// Предложенное и старое правило одной фазы одновременно не живут: пока старое
+// принимается, новую смену клиент не предлагает (tick).
+func (c *Client) ruleForDataLocked(phase uint8, seq uint32, now time.Time) (slot ruleSlot, switching, ok bool) {
 	s := c.s
 	switch {
-	case r == s.send.num:
-		return s.send.rule, false, true
-	case answersPending:
-		return s.pending.rule, true, true
-	case s.old != nil && r == s.old.num && now.Before(s.oldUntil):
-		return s.old.rule, false, true
+	case phase == s.send.phase():
+		return s.send, false, true
+	case s.pending != nil && phase == s.pending.phase() && seq > s.pendingSince:
+		return *s.pending, true, true
+	case s.old != nil && phase == s.old.phase() && now.Before(s.oldUntil):
+		return *s.old, false, true
 	}
-	return Rule{}, false, false
+	return ruleSlot{}, false, false
 }
 
 // timer — повтор СМЕНЫ без ответа и смена правила раз в интервал.
@@ -340,9 +361,20 @@ func (c *Client) tick(force bool) {
 			s.pendingSent = now
 			pkt = c.changePacketLocked()
 		}
-	case force || (s.traffic && now.Sub(s.lastChange) >= c.every):
-		// Без трафика правило не меняем: иначе раз в минуту по пустому
-		// туннелю ходили бы СМЕНА и ПРИНЯТО — лишний заметный ритм.
+	case !force && !s.wanted && !(s.traffic && now.Sub(s.lastChange) >= c.every):
+		// Менять не пора. Без трафика правило не меняем вовсе: иначе раз в
+		// минуту по пустому туннелю ходили бы СМЕНА и ПРИНЯТО — заметный ритм.
+	case now.Before(s.oldUntil):
+		// Старое правило ещё принимается. Предложи мы сейчас новое, у него была
+		// бы та же фаза, что у старого, и ДАННЫЕ этой фазы было бы не различить
+		// (Р-33). Откладываем до конца окна; команду запоминаем.
+		if force {
+			c.log.Printf("сессия %08x: сменю правило через %v — старое №%d ещё принимается",
+				s.id, s.oldUntil.Sub(now).Round(100*time.Millisecond), s.old.num)
+			s.wanted = true
+		}
+	default:
+		s.wanted = false
 		pkt = c.proposeLocked(now)
 	}
 	c.mu.Unlock()
@@ -357,10 +389,11 @@ func (c *Client) startSessionLocked(now time.Time, why string) {
 	}
 	c.s = &clientSession{id: id, lastRecv: now, send: ruleSlot{0, c.rule0}}
 	c.log.Printf("новая сессия %08x (%s), правило 0 = %v", id, why, c.rule0)
+	c.keylog.write(id, c.keys, c.rule0)
 }
 
 // proposeLocked выбирает новое правило и возвращает пакет СМЕНА.
-// Правило — случайное из 17 комбинаций, кроме текущей (SPEC, 7.3).
+// Правило — случайное из 18 комбинаций, кроме текущей (SPEC, 7.3).
 func (c *Client) proposeLocked(now time.Time) []byte {
 	s := c.s
 	var candidates []Rule
@@ -370,7 +403,7 @@ func (c *Client) proposeLocked(now time.Time) []byte {
 		}
 	}
 	s.pending = &ruleSlot{nextRuleNum(s.send.num), candidates[mrand.IntN(len(candidates))]}
-	s.pendingSent, s.pendingSince = now, s.maxServerSeq
+	s.pendingSent, s.pendingSince, s.pendingFirst = now, s.maxServerSeq, s.seq+1
 	c.log.Printf("сессия %08x: предлагаю правило №%d = %v", s.id, s.pending.num, s.pending.rule)
 	return c.changePacketLocked()
 }
@@ -382,12 +415,13 @@ func (c *Client) changePacketLocked() []byte {
 		return nil // номера кончились: следующий пакет WireGuard начнёт новую сессию
 	}
 	s.seq++
-	h := Header{Type: TypeChange, Rule: s.pending.num, Session: s.id, Seq: s.seq}
-	return SealControl(c.keys.ClientToServer, h, s.pending.rule.Encode())
+	h := Header{Type: TypeChange, Session: s.id, Seq: s.seq}
+	return SealControl(c.keys.ClientToServer.AEAD, h, EncodeRule(s.pending.num, s.pending.rule), changeMinJunk, MaxJunk)
 }
 
-// switchLocked — сервер принял предложенное правило: переходим на него.
-// Старое ещё 10 с принимаем — пакеты в сети могут обгонять друг друга.
+// switchLocked — сервер подтвердил предложенное правило: только теперь
+// переходим на него, как в TCP — сначала подтверждение, потом новое. Старое
+// ещё oldRuleGrace принимаем — пакеты в сети могут обгонять друг друга.
 func (c *Client) switchLocked(now time.Time, why string) {
 	s := c.s
 	old := s.send

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,9 +20,14 @@ const maxUDP = 65535
 // Тайм-ауты протокола (SPEC, раздел 7.5).
 const (
 	retransmitInterval = time.Second       // повтор СМЕНЫ без ответа
-	oldRuleGrace       = 10 * time.Second  // старое правило ещё принимается
 	clientIdleTimeout  = 120 * time.Second // клиент: тишина от сервера → новая сессия
 )
+
+// oldRuleGrace — сколько после смены ещё принимается старое правило (пакеты,
+// обогнанные в сети). Пока оно принимается, клиент новую смену не предлагает:
+// по одному биту фазы старое правило не отличить от предложенного (Р-33).
+// Переменная, а не константа, — чтобы тесты могли её укоротить.
+var oldRuleGrace = 3 * time.Second
 
 // logger — лог одного прокси: обычные записи, подробные (-v) и записи о
 // выброшенных пакетах не чаще раза в секунду (Р-16): иначе потоком мусора
@@ -73,13 +79,16 @@ func (l *logger) stats() string {
 // packetLine — строка подробного лога: что было и во что превратилось.
 // Например:
 //
-//	WG Handshake Initiation 148 Б [0100000012ab34cd] ▶ ДАННЫЕ с=3f2a0c91 п=1 №3 199 Б (+27 +24 мусор) [3001...]
+//	WG Handshake Initiation 148 Б [0100000012ab34cd] ▶ ДАННЫЕ с=3f2a0c91 №3 п=1 223 Б (+50 служ. +25 мусор) [3801...]
 //
-// Первые байты в hex на защите показывают, во что превращается «01 00 00 00».
-func packetLine(arrow string, wg []byte, wire []byte, h Header) string {
-	return fmt.Sprintf("WG %-20s %4d Б [%s] %s %s с=%08x п=%d №%d %4d Б (+%d +%d мусор) [%s]",
+// п= — номер правила: в пакете его нет (только фаза), но сам прокси знает, каким
+// правилом упаковал или распаковал пакет. Первые байты в hex на защите
+// показывают, во что превращается «01 00 00 00».
+func packetLine(arrow string, wg []byte, wire []byte, h Header, slot ruleSlot) string {
+	const overhead = Overhead
+	return fmt.Sprintf("WG %-20s %4d Б [%s] %s %s с=%08x №%d п=%d %4d Б (+%d служ. +%d мусор) [%s]",
 		wgMessageName(wg), len(wg), headHex(wg), arrow,
-		h.Type, h.Session, h.Rule, h.Seq, len(wire), FixedOverhead, h.JunkLen, headHex(wire))
+		h.Type, h.Session, h.Seq, slot.num, len(wire), overhead, len(wire)-overhead-len(wg), headHex(wire))
 }
 
 func headHex(p []byte) string {
@@ -124,11 +133,43 @@ type ruleSlot struct {
 	rule Rule
 }
 
-// nextRuleNum — номер следующего правила: после 255 идёт 1, а 0 бывает только
-// в начале сессии (SPEC, 7.3).
-func nextRuleNum(n uint8) uint8 {
-	if n == 255 {
-		return 1
+// nextRuleNum — номер следующего правила: по кругу, после 255 идёт 0. Так
+// чётность (фаза) у соседних правил всегда разная (SPEC, 7.3; Р-33).
+func nextRuleNum(n uint8) uint8 { return n + 1 } // uint8: 255 + 1 = 0
+
+// phase — фаза правила: чётный (0) или нечётный (1) номер.
+func (r ruleSlot) phase() uint8 { return r.num & 1 }
+
+// keyLog — журнал ключей для Wireshark (Р-34), как SSLKEYLOGFILE у браузеров:
+// на каждую новую сессию — строка с номером сессии, ключами шифра обоих
+// направлений и правилом 0. По журналу диссектор расшифровывает пакеты: без
+// него в Wireshark виден только заголовок. В журнале секреты: он нужен только для отладки и
+// показа и по умолчанию выключен (параметр keylog в конфиге).
+type keyLog struct {
+	mu sync.Mutex
+	f  *os.File
+}
+
+// openKeyLog открывает журнал на дозапись; пустой путь — журнала нет (nil).
+func openKeyLog(path string) (*keyLog, error) {
+	if path == "" {
+		return nil, nil
 	}
-	return n + 1
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	return &keyLog{f: f}, nil
+}
+
+// write дописывает строку о сессии:
+//
+//	OBFS_SESSION <сессия> <ключ шифра клиент→сервер> <ключ шифра сервер→клиент> <правило 0 словами>
+func (k *keyLog) write(session uint32, keys Keys, rule0 Rule) {
+	if k == nil {
+		return
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	fmt.Fprintf(k.f, "OBFS_SESSION %08x %x %x %s\n", session, keys.ClientToServer.raw, keys.ServerToClient.raw, rule0.Words())
 }

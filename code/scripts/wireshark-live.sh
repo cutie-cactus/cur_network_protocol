@@ -4,12 +4,15 @@
 # Wireshark не умеет сам заходить в сетевой неймспейс, поэтому tcpdump
 # (под sudo, внутри nsB) пишет пакеты в канал «|», а Wireshark (от обычного
 # пользователя) читает их из канала: -i - означает «захват со стандартного входа».
-# По умолчанию Wireshark загружает диссектор wireshark/obfs.lua — пакеты
-# обёртки разобраны по полям, а внутри видно сообщение WireGuard.
-# Запуск БЕЗ sudo (пароль спросится только для tcpdump):
-#   scripts/wireshark-live.sh                 — с диссектором obfs, всё подряд
-#   scripts/wireshark-live.sh --plain         — без диссектора: как видит DPI
-#   scripts/wireshark-live.sh 'obfs.type != 0' — с фильтром отображения
+# Три вида — те же, что в сводке analyze.sh:
+#   scripts/wireshark-live.sh                  — диссектор obfs и журнал ключей
+#                                                run/keylog.txt: правила, расшифрованные
+#                                                тела и WireGuard внутри видны;
+#   scripts/wireshark-live.sh --nokeys         — диссектор без ключей: так видит
+#                                                тот, кто знает протокол obfs;
+#   scripts/wireshark-live.sh --plain          — без диссектора: так видит DPI;
+#   scripts/wireshark-live.sh 'obfs.type != 0' — фильтр отображения (после режима).
+# Запуск БЕЗ sudo (пароль спросится только для tcpdump).
 # Wireshark запускается в фоне, терминал сразу освобождается.
 source "$(dirname "$0")/common.sh"
 [[ $EUID -ne 0 ]] || die "запускай без sudo: Wireshark под root запускать не стоит"
@@ -20,11 +23,15 @@ dumpcap=$(command -v dumpcap || echo /usr/bin/dumpcap)
   sudo usermod -aG wireshark \$USER
 и перелогинься (или в этом терминале: newgrp wireshark)"
 
-args=(-X "lua_script:$LUA")
-if [[ ${1:-} == --plain ]]; then
-	# Явно выключаем obfs: если диссектор установлен в папку личных плагинов,
-	# Wireshark загружает его сам.
-	args=(--disable-protocol obfs)
+args=(-X "lua_script:$LUA" -o "obfs.keylog:$KEYLOG")
+if [[ ${1:-} == --nokeys ]]; then
+	args=(-X "lua_script:$LUA" -o "obfs.keylog:")
+	shift
+elif [[ ${1:-} == --plain ]]; then
+	# Диссектор загружаем и выключаем: если он установлен в папку личных
+	# плагинов, Wireshark загружает его сам, а без загрузки ключ
+	# --disable-protocol obfs не сработал бы (Wireshark не знал бы протокола).
+	args=(-X "lua_script:$LUA" --disable-protocol obfs)
 	shift
 fi
 [[ -n ${1:-} ]] && args+=(-Y "$1")

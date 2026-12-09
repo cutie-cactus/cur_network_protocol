@@ -51,6 +51,7 @@ type Server struct {
 	rule0      Rule
 	allow      allowSet
 	timeout    time.Duration // сколько молчания сессия живёт
+	keylog     *keyLog       // журнал ключей для Wireshark; nil — выключен
 	log        *logger
 
 	done chan struct{}  // закрывается при остановке
@@ -96,13 +97,21 @@ type serverSession struct {
 	old          *ruleSlot // предыдущее: ещё принимаем
 	oldConfirmed bool      // клиент уже прислал пакет по send → old живёт до oldUntil
 	oldUntil     time.Time
-	closed       bool
+	// sendSince — номер пакета СМЕНЫ, которая ввела текущее правило. Все ДАННЫЕ
+	// клиента по нему идут с номерами больше: клиент переходит только после
+	// ответа на эту СМЕНУ. ДАННЫЕ той же фазы с номером меньше — это пакеты
+	// позапрошлого правила (у правил n и n−2 фаза одна) или их повтор (Р-36).
+	sendSince uint32
+	// dead — сессии отправлен СБРОС из-за расхождения: клиент её бросил,
+	// janitor закроет её на следующем тике.
+	dead   bool
+	closed bool
 }
 
-func NewServer(listen *net.UDPConn, wgAddr netip.AddrPort, wgConfPath string, rule0 Rule, allow allowSet, timeout time.Duration, l *logger) (*Server, error) {
+func NewServer(listen *net.UDPConn, wgAddr netip.AddrPort, wgConfPath string, rule0 Rule, allow allowSet, timeout time.Duration, kl *keyLog, l *logger) (*Server, error) {
 	s := &Server{
 		listen: listen, wgAddr: unmap(wgAddr), wgConfPath: wgConfPath,
-		rule0: rule0, allow: allow, timeout: timeout, log: l,
+		rule0: rule0, allow: allow, timeout: timeout, keylog: kl, log: l,
 		done:      make(chan struct{}),
 		sessions:  map[uint32]*serverSession{},
 		lastReset: map[uint32]time.Time{},
@@ -131,6 +140,7 @@ func (s *Server) Close() { s.listen.Close() }
 // fromClients — главный цикл: пакеты от клиентов-прокси.
 func (s *Server) fromClients() {
 	buf := make([]byte, maxUDP)
+	scratch := make([]byte, maxUDP) // сюда расшифровываются пакеты под шифром
 	for {
 		n, from, err := s.listen.ReadFromUDPAddrPort(buf)
 		if err != nil {
@@ -147,64 +157,67 @@ func (s *Server) fromClients() {
 			s.log.drop("выброшен пакет %d байт от %s: %v", n, from, err)
 			continue
 		}
-		if sess := s.findSession(pkt, h, from); sess != nil {
-			s.handle(sess, pkt, h, from)
+		s.mu.Lock()
+		sess := s.sessions[h.Session]
+		s.mu.Unlock()
+		// Обычный случай: сессия известна и пакет подлинный для неё. Иначе —
+		// сессия незнакома или номер занят другим абонентом: разбираемся в unknown.
+		if sess != nil && s.handle(sess, pkt, h, from, scratch) {
+			continue
+		}
+		if sess = s.unknown(pkt, h, from, sess, scratch); sess != nil {
+			s.handle(sess, pkt, h, from, scratch)
 		}
 	}
 }
 
-// findSession находит сессию пакета или заводит новую (SPEC, 7.1 и 7.7).
-// Возвращает nil, если пакет выброшен или на него ответили СБРОСОМ.
-func (s *Server) findSession(pkt []byte, h Header, from netip.AddrPort) *serverSession {
+// unknown — пакет незнакомой сессии или не подошедший к ключам своей сессии
+// (SPEC, 7.1 и 7.7). Чей это пакет, сервер узнаёт, проверяя его ключами каждого
+// абонента по очереди: шифр от правила не зависит, поэтому проверка одна и та же
+// для любого пакета. Возвращает новую сессию, если пакет её начинает; nil —
+// пакет выброшен или на него ответили СБРОСОМ.
+func (s *Server) unknown(pkt []byte, h Header, from netip.AddrPort, taken *serverSession, scratch []byte) *serverSession {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Обычный случай: сессия известна, тег сходится с ключом её абонента.
-	sess := s.sessions[h.Session]
-	if sess != nil && Verify(sess.sub.keys.ClientToServer, pkt) {
-		return sess
-	}
-
-	// Сессия незнакома (или номер занят другим абонентом): чей это пакет,
-	// узнаём, проверяя тег ключом каждого абонента по очереди.
 	var sub *subscriber
+	start := false
 	for _, cand := range s.subs {
-		if sess != nil && cand.peer.PublicKey == sess.sub.peer.PublicKey {
+		if taken != nil && cand.peer.PublicKey == taken.sub.peer.PublicKey {
 			continue // этим ключом уже проверили
 		}
-		if Verify(cand.keys.ClientToServer, pkt) {
-			sub = cand
-			break
+		body, err := OpenAEAD(cand.keys.ClientToServer.AEAD, pkt, scratch)
+		if err != nil {
+			continue
 		}
+		sub = cand
+		switch h.Type {
+		case TypeData:
+			// Начало сессии — первый пакет клиента: номер 1, правило 0 (фаза 0).
+			start = h.Seq == 1 && h.Phase == 0
+		case TypeChange:
+			// Или СМЕНА на правило 1, если первый пакет потерялся или опоздал.
+			num, _, err := DecodeRule(body)
+			start = err == nil && num == 1
+		}
+		break
 	}
 	if sub == nil {
 		// Мусор, чужой ключ или подделка. Ничего не отвечаем: сканер не
 		// должен узнать, что здесь кто-то есть.
-		s.log.drop("выброшен пакет %d байт от %s: тег не сошёлся ни с одним ключом абонентов", len(pkt), from)
+		s.log.drop("выброшен пакет %d байт от %s: не подошёл ни один ключ абонентов", len(pkt), from)
 		return nil
 	}
 
-	// Завести сессию может только её начало: ДАННЫЕ по правилу 0 или СМЕНА на
-	// правило 1. Иначе сервер эту сессию не помнит (перезапущен, сессия
-	// истекла) или номер занят — отвечаем СБРОС, клиент начнёт заново (SPEC, 7.4).
-	start := (h.Type == TypeData && h.Rule == 0) || (h.Type == TypeChange && h.Rule == 1)
-	if sess != nil || !start {
+	// Завести сессию может только её начало. Иначе сервер эту сессию не помнит
+	// (перезапущен, сессия истекла) или номер занят — отвечаем СБРОС, клиент
+	// начнёт заново (SPEC, 7.4).
+	if taken != nil || !start {
 		why := "сессия неизвестна"
-		if sess != nil {
+		if taken != nil {
 			why = "номер сессии занят другим абонентом"
 		}
-		now := time.Now()
-		if now.Sub(s.lastReset[h.Session]) < resetInterval {
-			s.log.drop("абонент %v, сессия %08x от %s: %s — СБРОС уже был меньше секунды назад", sub, h.Session, from, why)
-			return nil
-		}
-		s.lastReset[h.Session] = now
-		s.log.drop("абонент %v, сессия %08x от %s: %s — отвечаю СБРОС", sub, h.Session, from, why)
-		// СБРОС не длиннее пакета, на который он отвечает: иначе повтором
-		// коротких записанных пакетов с чужим адресом отправителя можно было бы
-		// направлять на этот адрес больше байт, чем отправил сам (усиление).
-		reset := sealControlJunk(sub.keys.ServerToClient, Header{Type: TypeReset, Session: h.Session}, nil, len(pkt)-FixedOverhead)
-		s.sendTo(reset, from, true)
+		s.resetLocked(sub, h, from, len(pkt), why)
 		return nil
 	}
 	if len(s.sessions) >= maxSessions {
@@ -232,7 +245,7 @@ func (s *Server) findSession(pkt []byte, h Header, from netip.AddrPort) *serverS
 		s.log.Printf("не удалось открыть сокет к WireGuard для новой сессии: %v", err)
 		return nil
 	}
-	sess = &serverSession{
+	sess := &serverSession{
 		id: h.Session, sub: sub, wg: conn,
 		addr: from, lastRecv: time.Now(),
 		send: ruleSlot{0, s.rule0},
@@ -240,9 +253,31 @@ func (s *Server) findSession(pkt []byte, h Header, from netip.AddrPort) *serverS
 	s.sessions[h.Session] = sess
 	s.log.Printf("новая сессия %08x: абонент %v с %s, правило 0 = %v; к WireGuard с %s",
 		h.Session, sub, from, s.rule0, conn.LocalAddr())
+	s.keylog.write(h.Session, sub.keys, s.rule0)
 	s.wg.Add(1)
 	go func() { defer s.wg.Done(); s.fromWireGuard(sess) }()
 	return sess
+}
+
+// resetLocked отвечает СБРОС абоненту sub на пакет сессии h.Session длиной
+// reqLen. СБРОС не длиннее этого пакета и на один номер сессии — не чаще раза
+// в секунду: иначе повтором коротких записанных пакетов с чужим адресом
+// отправителя можно было бы направлять на этот адрес больше байт, чем отправил
+// сам (Р-31). Вызывается под s.mu.
+func (s *Server) resetLocked(sub *subscriber, h Header, from netip.AddrPort, reqLen int, why string) {
+	now := time.Now()
+	if now.Sub(s.lastReset[h.Session]) < resetInterval {
+		s.log.drop("абонент %v, сессия %08x от %s: %s — СБРОС уже был меньше секунды назад", sub, h.Session, from, why)
+		return
+	}
+	if reqLen < Overhead {
+		s.log.drop("абонент %v, сессия %08x от %s: %s — запрос короче СБРОСА, не отвечаю", sub, h.Session, from, why)
+		return
+	}
+	s.lastReset[h.Session] = now
+	s.log.drop("абонент %v, сессия %08x от %s: %s — отвечаю СБРОС", sub, h.Session, from, why)
+	reset := SealControl(sub.keys.ServerToClient.AEAD, Header{Type: TypeReset, Session: h.Session}, nil, 0, reqLen-Overhead)
+	s.sendTo(reset, from, true)
 }
 
 // makeRoomLocked — можно ли завести абоненту sub ещё одну сессию. Если у него
@@ -276,76 +311,113 @@ func (s *Server) makeRoomLocked(sub *subscriber) bool {
 	return false
 }
 
-// handle — подлинный пакет известной сессии (SPEC, раздел 8, шаги 3–4).
+// handle — пакет известной сессии (SPEC, раздел 8, шаги 2–5). Возвращает
+// false, если пакет не подлинный для этой сессии: тогда им займётся unknown.
 // Адрес сессии и время её последнего пакета меняются только после того, как
 // пакет успешно обработан: отброшенный пакет ни на что не влияет (SPEC, 8).
-func (s *Server) handle(sess *serverSession, pkt []byte, h Header, from netip.AddrPort) {
+func (s *Server) handle(sess *serverSession, pkt []byte, h Header, from netip.AddrPort, scratch []byte) bool {
 	now := time.Now()
-	body := Body(pkt, h)
+	k := sess.sub.keys.ClientToServer
 
 	sess.mu.Lock()
-	// Смена адреса (SPEC, 7.6): с другого адреса принимаем только пакет с
-	// номером больше всех прежних — значит, клиент переехал. Не больше — это
-	// повтор перехваченного пакета: адрес не трогаем, пакет выбрасываем.
-	if from != sess.addr && h.Seq <= sess.maxSeq {
-		sess.mu.Unlock()
-		s.log.drop("сессия %08x: выброшен повтор с %s (№%d не новее №%d), адрес не меняю", sess.id, from, h.Seq, sess.maxSeq)
-		return
+	// Повтор с чужого адреса (SPEC, 7.6): номер пакета не больше наибольшего.
+	// Проверяем после проверки подлинности — до неё пакет мог быть и чужим.
+	replay := func() bool {
+		if from != sess.addr && h.Seq <= sess.maxSeq {
+			sess.mu.Unlock()
+			s.log.drop("сессия %08x: выброшен повтор с %s (№%d не новее №%d), адрес не меняю", sess.id, from, h.Seq, sess.maxSeq)
+			return true
+		}
+		return false
 	}
 
-	switch h.Type {
-	case TypeData:
-		rule, confirms, ok := sess.ruleForDataLocked(h.Rule, now)
+	if h.Type == TypeData {
+		// Номера правила в пакете нет — только фаза (Р-33).
+		slot, confirms, ok := sess.ruleForDataLocked(h.Phase, h.Seq, now)
 		if !ok {
+			// К пакету не подходит ни одно известное правило. Если пакет всё же
+			// подлинный и свежий, значит, клиент шлёт по правилу, которого сервер
+			// не знает: стороны разошлись — СБРОС, клиент начнёт новую сессию.
+			// Старый пакет или повтор (номер не новее) так не срабатывает.
+			fresh := h.Seq > sess.maxSeq
 			sess.mu.Unlock()
-			s.log.drop("сессия %08x: выброшены ДАННЫЕ по незнакомому правилу №%d", sess.id, h.Rule)
-			return
+			if !Authentic(k, pkt, scratch) {
+				return false
+			}
+			if fresh {
+				sess.mu.Lock()
+				sess.dead = true
+				sess.mu.Unlock()
+				s.mu.Lock()
+				s.resetLocked(sess.sub, h, from, len(pkt), "фаза не подходит ни к одному правилу сессии")
+				s.mu.Unlock()
+			} else {
+				s.log.drop("сессия %08x: выброшены ДАННЫЕ фазы %d — старый пакет давно сменённого правила", sess.id, h.Phase)
+			}
+			return true
 		}
-		wg, err := rule.Unpack(body, h.Seq)
+		wg, err := OpenData(k, h, slot.rule, pkt, scratch)
 		if err != nil {
 			sess.mu.Unlock()
-			s.log.drop("сессия %08x: выброшены ДАННЫЕ (правило №%d): %v", sess.id, h.Rule, err)
-			return
+			return false
+		}
+		if replay() {
+			return true
 		}
 		if confirms {
 			// Первый пакет клиента по новому правилу: клиент перешёл, старое
-			// правило принимаем ещё 10 с (SPEC, 7.3).
+			// правило принимаем ещё oldRuleGrace (SPEC, 7.3).
 			sess.oldConfirmed, sess.oldUntil = true, now.Add(oldRuleGrace)
 		}
 		s.acceptedLocked(sess, from, h.Seq, now)
 		sess.mu.Unlock()
 		if s.log.verbose {
-			s.log.Print(packetLine("▶", wg, pkt, h))
+			s.log.Print(packetLine("▶", wg, pkt, h, slot))
 		}
 		if _, err := sess.wg.WriteToUDPAddrPort(wg, s.wgAddr); err != nil {
 			s.log.drop("сессия %08x: ошибка отправки в WireGuard: %v", sess.id, err)
-			return
+			return true
 		}
 		s.log.toWG.Add(1)
 		s.log.toWGBytes.Add(uint64(len(wg)))
+		return true
+	}
 
-	case TypeChange:
-		// Повтор служебного пакета. Клиент каждую СМЕНУ, в том числе
-		// повторную, отправляет с новым номером пакета. СМЕНА с номером не
-		// новее последней обработанной — это запись, повторённая кем-то
-		// другим: обработай мы её, сервер перешёл бы на старое правило, и
-		// клиент перестал бы его понимать (SPEC, 7.3; Р-31). Выбрасываем молча.
-		if h.Seq <= sess.lastChangeSeq {
-			sess.mu.Unlock()
-			s.log.drop("сессия %08x: выброшен повтор СМЕНЫ (№%d не новее №%d)", sess.id, h.Seq, sess.lastChangeSeq)
-			return
-		}
-		sess.lastChangeSeq = h.Seq
-		reply := s.changeLocked(sess, h, body)
-		s.acceptedLocked(sess, from, h.Seq, now)
-		addr := sess.addr
+	// Служебные пакеты всегда под шифром (Р-34).
+	body, err := OpenAEAD(k.AEAD, pkt, scratch)
+	if err != nil {
 		sess.mu.Unlock()
-		s.sendTo(reply, addr, true)
-
-	default:
+		return false
+	}
+	if replay() {
+		return true
+	}
+	if h.Type != TypeChange {
 		sess.mu.Unlock()
 		s.log.drop("сессия %08x: выброшен %v — такие шлёт только сервер", sess.id, h.Type)
+		return true
 	}
+	// Повтор служебного пакета. Клиент каждую СМЕНУ, в том числе повторную,
+	// отправляет с новым номером пакета. СМЕНА с номером не новее последней
+	// обработанной — это запись, повторённая кем-то другим: обработай мы её,
+	// сервер перешёл бы на старое правило, и клиент перестал бы его понимать
+	// (SPEC, 7.3; Р-31). Выбрасываем молча.
+	if h.Seq <= sess.lastChangeSeq {
+		sess.mu.Unlock()
+		s.log.drop("сессия %08x: выброшен повтор СМЕНЫ (№%d не новее №%d)", sess.id, h.Seq, sess.lastChangeSeq)
+		return true
+	}
+	sess.lastChangeSeq = h.Seq
+	reply, reset := s.changeLocked(sess, h.Seq, body, len(pkt))
+	if reset {
+		sess.dead = true // клиент начнёт новую сессию, эта больше не нужна
+	} else {
+		s.acceptedLocked(sess, from, h.Seq, now)
+	}
+	addr := sess.addr
+	sess.mu.Unlock()
+	s.sendTo(reply, addr, true)
+	return true
 }
 
 // acceptedLocked — пакет обработан. Только теперь он может сменить адрес
@@ -362,51 +434,63 @@ func (s *Server) acceptedLocked(sess *serverSession, from netip.AddrPort, seq ui
 	}
 }
 
-// ruleForDataLocked — каким правилом распаковать ДАННЫЕ клиента. confirms —
-// это первый пакет клиента по новому правилу (после успешной распаковки
-// старое правило получит 10 с, SPEC, 7.3).
-func (sess *serverSession) ruleForDataLocked(r uint8, now time.Time) (rule Rule, confirms, ok bool) {
+// ruleForDataLocked — каким правилом распаковать ДАННЫЕ клиента фазы phase с
+// номером пакета seq: текущим (фаза совпала) или старым (пока оно ещё
+// принимается). У текущего и старого фазы разные — путаницы нет. Но фаза
+// текущего правила n совпадает с фазой позапрошлого n−2: пакет этой фазы с
+// номером не больше СМЕНЫ, которая ввела правило n, — пакет правила n−2 или его
+// повтор. Им не распаковываем и переходом его не считаем (Р-36).
+// confirms — это первый пакет клиента по новому правилу (после успешной
+// распаковки старое правило получит oldRuleGrace, SPEC, 7.3).
+func (sess *serverSession) ruleForDataLocked(phase uint8, seq uint32, now time.Time) (slot ruleSlot, confirms, ok bool) {
 	switch {
-	case r == sess.send.num:
-		return sess.send.rule, sess.old != nil && !sess.oldConfirmed, true
-	case sess.old != nil && r == sess.old.num && (!sess.oldConfirmed || now.Before(sess.oldUntil)):
-		return sess.old.rule, false, true
+	case phase == sess.send.phase() && seq > sess.sendSince:
+		return sess.send, sess.old != nil && !sess.oldConfirmed, true
+	case phase == sess.send.phase():
+		return ruleSlot{}, false, false // правило n−2
+	case sess.old != nil && phase == sess.old.phase() && (!sess.oldConfirmed || now.Before(sess.oldUntil)):
+		return *sess.old, false, true
 	}
-	return Rule{}, false, false
+	return ruleSlot{}, false, false
 }
 
-// changeLocked — ответ на свежую СМЕНУ (SPEC, 7.3): ПРИНЯТО или ОТКАЗ.
-func (s *Server) changeLocked(sess *serverSession, h Header, body []byte) []byte {
-	answer := func(t MsgType, b []byte) []byte {
+// changeLocked — ответ на свежую СМЕНУ с номером пакета changeSeq (SPEC, 7.3):
+// ПРИНЯТО, ОТКАЗ или СБРОС (reset). В ПРИНЯТО и ОТКАЗЕ — номер пакета СМЕНЫ, на
+// которую отвечаем (Р-36). Ответ не длиннее СМЕНЫ (reqLen): повтором записанной
+// СМЕНЫ с чужим адресом нельзя получить усиление.
+func (s *Server) changeLocked(sess *serverSession, changeSeq uint32, body []byte, reqLen int) (reply []byte, reset bool) {
+	k := sess.sub.keys.ServerToClient.AEAD
+	answer := func(t MsgType, num uint8, rule Rule) []byte {
 		sess.seq = nextServerSeq(sess.seq)
-		return SealControl(sess.sub.keys.ServerToClient, Header{Type: t, Rule: h.Rule, Session: sess.id, Seq: sess.seq}, b)
+		return SealControl(k, Header{Type: t, Session: sess.id, Seq: sess.seq},
+			EncodeAnswer(num, rule, changeSeq), 0, reqLen-Overhead-answerBody)
 	}
-	rule, err := DecodeRule(body)
+	num, rule, err := DecodeRule(body)
 	switch {
 	case err != nil:
-		s.log.Printf("сессия %08x: ОТКАЗ на СМЕНУ №%d — неверное тело", sess.id, h.Rule)
-		return answer(TypeReject, make([]byte, ruleBody)) // своё тело не разобрать — отвечаем нулями
-	case h.Rule == sess.send.num && rule == sess.send.rule:
+		s.log.Printf("сессия %08x: ОТКАЗ на СМЕНУ — неверное тело", sess.id)
+		return answer(TypeReject, 0, Rule{}), false // своё тело не разобрать — в ответе нули
+	case num == sess.send.num && rule == sess.send.rule:
 		// Повторная СМЕНА на уже принятое правило: ПРИНЯТО потерялось.
 		// Отвечаем ещё раз, ничего не меняя.
-		return answer(TypeAccept, body)
-	case h.Rule != nextRuleNum(sess.send.num):
+		return answer(TypeAccept, num, rule), false
+	case num != nextRuleNum(sess.send.num):
 		// Клиент всегда предлагает номер, следующий за текущим. Другой номер
-		// (в том числе 0 или номер текущего правила с другими стратегиями)
-		// значит, что стороны разошлись, — принимать такое нельзя.
-		s.log.Printf("сессия %08x: ОТКАЗ на СМЕНУ №%d — ждали №%d", sess.id, h.Rule, nextRuleNum(sess.send.num))
-		return answer(TypeReject, body)
+		// значит, что стороны разошлись (например, сервер завёл сессию заново).
+		// Договориться дальше нельзя: СБРОС, клиент начнёт новую сессию.
+		s.log.Printf("сессия %08x: СМЕНА на №%d, а ждали №%d — стороны разошлись, отвечаю СБРОС", sess.id, num, nextRuleNum(sess.send.num))
+		return SealControl(k, Header{Type: TypeReset, Session: sess.id}, nil, 0, reqLen-Overhead), true
 	case !s.allow.Allows(rule):
-		s.log.Printf("сессия %08x: ОТКАЗ на СМЕНУ №%d = %v — стратегии нет в allow (%v)", sess.id, h.Rule, rule, s.allow)
-		return answer(TypeReject, body)
+		s.log.Printf("сессия %08x: ОТКАЗ на СМЕНУ №%d = %v — стратегии нет в allow (%v)", sess.id, num, rule, s.allow)
+		return answer(TypeReject, num, rule), false
 	}
 	// Принимаем. Сервер сразу переходит на новое правило для отправки, а
 	// старое продолжает принимать, пока клиент не перейдёт.
 	old := sess.send
 	sess.old, sess.oldConfirmed = &old, false
-	sess.send = ruleSlot{h.Rule, rule}
-	s.log.Printf("сессия %08x: ПРИНЯТО правило №%d = %v", sess.id, h.Rule, rule)
-	return answer(TypeAccept, body)
+	sess.send, sess.sendSince = ruleSlot{num, rule}, changeSeq
+	s.log.Printf("сессия %08x: ПРИНЯТО правило №%d = %v", sess.id, num, rule)
+	return answer(TypeAccept, num, rule), false
 }
 
 // nextServerSeq — следующий номер пакета сервера. После 2³²−1 — снова 1:
@@ -440,8 +524,9 @@ func (s *Server) fromWireGuard(sess *serverSession) {
 		wg := buf[:n]
 		sess.mu.Lock()
 		sess.seq = nextServerSeq(sess.seq)
-		h := Header{Rule: sess.send.num, Session: sess.id, Seq: sess.seq}
-		pkt, err := SealData(sess.sub.keys.ServerToClient, h, sess.send.rule, wg)
+		slot := sess.send
+		h := Header{Session: sess.id, Seq: sess.seq}
+		pkt, err := SealData(sess.sub.keys.ServerToClient, h, slot.phase(), slot.rule, wg)
 		addr := sess.addr
 		sess.mu.Unlock()
 		if err != nil {
@@ -450,7 +535,7 @@ func (s *Server) fromWireGuard(sess *serverSession) {
 		}
 		if s.sendTo(pkt, addr, false) && s.log.verbose {
 			h, _ := ParseHeader(pkt)
-			s.log.Print(packetLine("◀", wg, pkt, h))
+			s.log.Print(packetLine("◀", wg, pkt, h, slot))
 		}
 	}
 }
@@ -481,9 +566,12 @@ func (s *Server) janitor() {
 			s.mu.Lock()
 			for _, sess := range s.sessions {
 				sess.mu.Lock()
-				idle := now.Sub(sess.lastRecv)
+				idle, dead := now.Sub(sess.lastRecv), sess.dead
 				sess.mu.Unlock()
-				if idle > s.timeout {
+				switch {
+				case dead:
+					s.closeSessionLocked(sess, "стороны разошлись, клиенту отправлен СБРОС")
+				case idle > s.timeout:
 					s.closeSessionLocked(sess, fmt.Sprintf("клиент молчал %v", idle.Round(time.Second)))
 				}
 			}

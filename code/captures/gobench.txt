@@ -1,8 +1,8 @@
-Обработка одного пакета 1382 байта правилом с реверсом: 2026-12-08 17:50:57, AMD Ryzen 7 PRO 5850U with Radeon Graphics, go1.27.4-X:nodwarf5
+Обработка одного пакета 1359 байт правилом с реверсом (шифр у каждого пакета): 2026-12-09 14:00:37, AMD Ryzen 7 PRO 5850U with Radeon Graphics, go1.27.4-X:nodwarf5
 Запуск: go test -run XXX -bench . -benchmem -count=3
-BenchmarkSealData-16    	  833586	      1403 ns/op	 984.95 MB/s	    1537 B/op	       1 allocs/op
-BenchmarkSealData-16    	  780838	      1416 ns/op	 976.27 MB/s	    1537 B/op	       1 allocs/op
-BenchmarkSealData-16    	  822477	      1407 ns/op	 982.06 MB/s	    1537 B/op	       1 allocs/op
-BenchmarkOpenData-16    	 1000000	      1066 ns/op	1297.03 MB/s	       0 B/op	       0 allocs/op
-BenchmarkOpenData-16    	 1000000	      1063 ns/op	1299.49 MB/s	       0 B/op	       0 allocs/op
-BenchmarkOpenData-16    	 1000000	      1048 ns/op	1318.70 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSealData-16    	  836904	      1263 ns/op	1075.85 MB/s	    1536 B/op	       1 allocs/op
+BenchmarkSealData-16    	  831909	      1273 ns/op	1067.56 MB/s	    1536 B/op	       1 allocs/op
+BenchmarkSealData-16    	  839631	      1276 ns/op	1064.80 MB/s	    1536 B/op	       1 allocs/op
+BenchmarkOpenData-16    	 1477069	       821.9 ns/op	1653.58 MB/s	       0 B/op	       0 allocs/op
+BenchmarkOpenData-16    	 1486294	       829.9 ns/op	1637.54 MB/s	       0 B/op	       0 allocs/op
+BenchmarkOpenData-16    	 1432884	       838.2 ns/op	1621.40 MB/s	       0 B/op	       0 allocs/op

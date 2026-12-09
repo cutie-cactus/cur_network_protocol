@@ -44,9 +44,9 @@ TUN_C=10.100.0.3
 WG_PORT_CLIENT=51821 # фиксированный порт WireGuard клиентов — чтобы дамп был предсказуемым
 WG_PORT_B=51820      # стандартный порт WireGuard
 # MTU туннеля одинаковый в обоих режимах, чтобы замер iperf3 сравнивал только
-# влияние прокси (Р-10). Предел 1500 − 20 − 8 − 90 − 32 = 1350 (SPEC, раздел 9):
-# самый большой пакет с самым длинным мусором занимает ровно 1500 байт.
-WG_MTU=1350
+# влияние прокси (Р-10). Предел 1500 − 20 − 8 − 113 − 32 = 1327 (SPEC, раздел 9):
+# самый большой пакет под шифром с самым длинным мусором занимает ровно 1500 байт.
+WG_MTU=1327
 
 # obfs-proxy.
 CLIENT_LISTEN=127.0.0.1:7000 # сюда смотрит endpoint WireGuard клиента в режиме obfuscated
@@ -97,6 +97,18 @@ tshark_user() {
 		sudo -u "$SUDO_USER" tshark "$@" 2>/dev/null
 	else
 		tshark "$@" 2>/dev/null
+	fi
+}
+
+# tshark без диссектора obfs — «взгляд DPI». Диссектор загружаем и тут же
+# выключаем: так ключ --disable-protocol работает и там, где диссектор не
+# установлен в плагины (иначе tshark не знает протокола obfs и падает). Под
+# root без sudo Wireshark скрипты Lua не грузит вовсе — выключать нечего.
+tshark_plain() {
+	if [[ $EUID -eq 0 && -z ${SUDO_USER:-} ]]; then
+		tshark_user "$@"
+	else
+		tshark_user -X lua_script:"$LUA" --disable-protocol obfs "$@"
 	fi
 }
 
@@ -216,6 +228,8 @@ write_proxy_confs() {
 		wireguard-config = $WG_B.conf
 		rule0 = $RULE0
 		# allow = const range mask fixed random align reverse   (по умолчанию разрешено всё)
+		# Журнал ключей для Wireshark (как SSLKEYLOGFILE): только для стенда и показа.
+		keylog = keylog.txt
 		# session-timeout = 180s
 	EOF
 	local side
@@ -395,6 +409,10 @@ stop_capture() {
 	grep -E "captured|dropped" "$RUN/tcpdump.log" || true
 }
 
+# Журнал ключей сервера-прокси: по нему диссектор расшифровывает пакеты (Р-34);
+# без него виден только заголовок.
+KEYLOG="$RUN/keylog.txt"
+
 # Полный цикл записи дампа: чистый стенд → нужный режим → tcpdump → ping с
 # обоих абонентов → стоп. Стенд пересоздаётся каждый раз, чтобы в дамп попали
 # handshake WireGuard и начало сессий obfs. В режиме с обёрткой посреди записи
@@ -402,7 +420,7 @@ stop_capture() {
 # $1 — скрипт режима (up-baseline.sh / up-obfuscated.sh), $2 — файл дампа.
 run_capture() {
 	local up_script=$1 file=$2
-	local count=${PING_COUNT:-6} pa pc
+	local count=${PING_COUNT:-10} pa pc
 	"$ROOT/scripts/setup-netns.sh"
 	"$ROOT/scripts/$up_script"
 	say "пишу дамп: tcpdump на $BR в $NS_B -> $file"
@@ -415,6 +433,9 @@ run_capture() {
 	ns_c ping -c "$count" -i 0.5 -q "$TUN_B" | grep -A1 transmitted &
 	pc=$!
 	if [[ $up_script == up-obfuscated.sh ]]; then
+		# Команда приходит, пока первое правило ещё в окне старого (3 с после
+		# первой смены): клиент отложит её до конца окна — в дампе смена будет
+		# примерно на 3-й секунде.
 		sleep 1.5
 		say "абоненту A: сменить правило сейчас (SIGUSR1)"
 		change_rule a

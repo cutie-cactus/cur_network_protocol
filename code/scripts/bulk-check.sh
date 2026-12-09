@@ -77,8 +77,8 @@ fi
 [[ -r $pcap ]] || die "нет дампа $pcap (он остаётся только с KEEP=1)"
 lost=$(cat "$RUN/bulk-lost.txt" 2>/dev/null || echo "?")
 
-ts() { tshark_user --disable-protocol obfs -r "$pcap" "$@"; } # без диссектора (как в analyze.sh)
-tso() { tshark_user -X lua_script:"$LUA" -r "$pcap" "$@"; }
+ts() { tshark_plain -r "$pcap" "$@"; } # без диссектора (как в analyze.sh)
+tso() { tshark_user -X lua_script:"$LUA" -o "obfs.keylog:$KEYLOG" -r "$pcap" "$@"; } # с журналом ключей
 say "разбираю дамп tshark (это самая долгая часть)"
 {
 	echo "Проверка на большом объёме: $(date '+%F %T'), ping 0..$max_ping + iperf3 TCP $DURATION с в каждую сторону (до $RATE бит/с), MTU туннеля $WG_MTU, смена правила раз в секунду"

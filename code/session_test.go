@@ -148,6 +148,13 @@ func writeWGConf(t *testing.T, path string, port uint16, peers ...testPeer) {
 
 var testRule0 = Rule{HeaderRange, JunkRandom, false}
 
+// TestMain укорачивает время приёма старого правила: пока оно идёт, клиент
+// новую смену не предлагает, и с настоящими 3 с тесты смены шли бы долго.
+func TestMain(m *testing.M) {
+	oldRuleGrace = 300 * time.Millisecond
+	os.Exit(m.Run())
+}
+
 type testServer struct {
 	*Server
 	addr netip.AddrPort
@@ -158,7 +165,7 @@ type testServer struct {
 func startServer(t *testing.T, conn *net.UDPConn, wgAddr netip.AddrPort, wgConf string, allow allowSet) *testServer {
 	t.Helper()
 	l, buf := newTestLogger(t, "[server]")
-	s, err := NewServer(conn, wgAddr, wgConf, testRule0, allow, 180*time.Second, l)
+	s, err := NewServer(conn, wgAddr, wgConf, testRule0, allow, 180*time.Second, nil, l)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +201,7 @@ func startClient(t *testing.T, server netip.AddrPort, psk []byte, every time.Dur
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := NewClient(wgConn, srvConn, server, DeriveKeys(psk), testRule0, every, l)
+	c := NewClient(wgConn, srvConn, server, DeriveKeys(psk), testRule0, every, nil, l)
 	done := make(chan struct{})
 	go func() { c.Run(); close(done) }()
 	tc := &testClient{Client: c, wg: listenLocal(t), listen: addrOf(wgConn), log: buf}
@@ -536,7 +543,7 @@ func TestGarbageGetsNoAnswer(t *testing.T) {
 	probes := [][]byte{
 		[]byte("hello"),
 		bytes.Repeat([]byte{0x30}, 100),
-		SealControl(stranger.ClientToServer, Header{Type: TypeChange, Rule: 1, Session: 7, Seq: 1}, []byte{1, 1, 0}),
+		SealControl(stranger.ClientToServer.AEAD, Header{Type: TypeChange, Session: 7, Seq: 1}, EncodeRule(1, testRule0), changeMinJunk, MaxJunk),
 	}
 	for _, p := range probes {
 		probe.WriteToUDPAddrPort(p, b.srv.addr)
@@ -579,7 +586,7 @@ func TestSessionIDCollision(t *testing.T) {
 	defer sc.Close()
 
 	start := func(k Keys) []byte {
-		p, _ := SealData(k.ClientToServer, Header{Rule: 0, Session: 0xABCD, Seq: 1}, testRule0, wgPacket(1, 148))
+		p, _ := SealData(k.ClientToServer, Header{Session: 0xABCD, Seq: 1}, 0, testRule0, wgPacket(1, 148))
 		return p
 	}
 	sa.WriteToUDPAddrPort(start(ka), b.srv.addr)
@@ -593,7 +600,7 @@ func TestSessionIDCollision(t *testing.T) {
 		t.Fatal("C не получил СБРОС")
 	}
 	h, err := ParseHeader(buf[:n])
-	if err != nil || h.Type != TypeReset || !Verify(kc.ServerToClient, buf[:n]) {
+	if _, aerr := OpenAEAD(kc.ServerToClient.AEAD, buf[:n], nil); err != nil || h.Type != TypeReset || aerr != nil {
 		t.Fatalf("C получил не СБРОС своим ключом: %+v %v", h, err)
 	}
 	b.srv.mu.Lock()
@@ -643,7 +650,7 @@ func TestReplayedChangeIgnored(t *testing.T) {
 	var old []byte
 	m.mu.Lock()
 	for _, p := range m.recorded {
-		if h, _ := ParseHeader(p); h.Type == TypeChange && h.Rule == 1 {
+		if h, _ := ParseHeader(p); h.Type == TypeChange { // первая СМЕНА сессии — на правило 1
 			old = p
 			break
 		}
@@ -665,7 +672,7 @@ func TestReplayedChangeIgnored(t *testing.T) {
 // startPacket — первый пакет сессии id абонента k (ДАННЫЕ по правилу 0), как
 // будто записанный когда-то и повторённый.
 func startPacket(k Keys, id uint32) []byte {
-	p, _ := SealData(k.ClientToServer, Header{Rule: 0, Session: id, Seq: 1}, testRule0, wgPacket(1, 148))
+	p, _ := SealData(k.ClientToServer, Header{Session: id, Seq: 1}, 0, testRule0, wgPacket(1, 148))
 	return p
 }
 
@@ -722,8 +729,8 @@ func TestResetLimited(t *testing.T) {
 	k := DeriveKeys(a.psk)
 	sock := listenLocal(t)
 	defer sock.Close()
-	// Самый короткий подлинный пакет незнакомой сессии: СМЕНА без мусора, 30 байт.
-	req := sealControlJunk(k.ClientToServer, Header{Type: TypeChange, Rule: 5, Session: 0x5555, Seq: 9}, []byte{1, 1, 0}, 0)
+	// Самый короткий подлинный пакет незнакомой сессии: СМЕНА без мусора, 56 байт.
+	req := SealControl(k.ClientToServer.AEAD, Header{Type: TypeChange, Session: 0x5555, Seq: 9}, EncodeRule(5, testRule0), 0, 0)
 	buf := make([]byte, maxUDP)
 	for i := range 3 {
 		sock.WriteToUDPAddrPort(req, b.srv.addr)
@@ -734,7 +741,7 @@ func TestResetLimited(t *testing.T) {
 				t.Fatal("нет СБРОСА")
 			}
 			h, perr := ParseHeader(buf[:n])
-			if perr != nil || h.Type != TypeReset || !Verify(k.ServerToClient, buf[:n]) {
+			if _, aerr := OpenAEAD(k.ServerToClient.AEAD, buf[:n], nil); perr != nil || h.Type != TypeReset || aerr != nil {
 				t.Fatalf("ответ не СБРОС: %+v %v", h, perr)
 			}
 			if n > len(req) {
@@ -742,6 +749,208 @@ func TestResetLimited(t *testing.T) {
 			}
 		} else if err == nil {
 			t.Fatalf("повтор №%d в ту же секунду снова получил СБРОС", i)
+		}
+	}
+}
+
+// Шифр у каждого пакета (Р-37): обмен идёт, а на проводе нет ни содержимого
+// пакета WireGuard, ни его перевёрнутой копии — ни в одном пакете.
+func TestContentHiddenOnWire(t *testing.T) {
+	saved := testRule0
+	testRule0 = Rule{HeaderMask, JunkAlign, true}
+	defer func() { testRule0 = saved }()
+	a := newPeer(1)
+	b := newBench(t, allowAll(), a)
+	m := startMiddlebox(t, b.srv.addr)
+	tc := startClient(t, m.addr(), a.psk, time.Hour)
+	const secret = "очень-секретное-содержимое"
+	tc.mustExchange(t, secret)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rev := []byte(secret)
+	reverse(rev)
+	h, _ := ParseHeader(m.recorded[0])
+	if h.Type != TypeData || h.Phase != 0 || len(m.recorded[0])%64 != 0 {
+		t.Fatalf("первый пакет: %+v, %d байт", h, len(m.recorded[0]))
+	}
+	for i, pkt := range m.recorded {
+		if bytes.Contains(pkt, []byte(secret)) || bytes.Contains(pkt, rev) {
+			t.Fatalf("пакет %d: содержимое пакета WireGuard видно на проводе", i)
+		}
+	}
+}
+
+// Фаза в пакетах ДАННЫЕ чередуется со сменой правила, а номера правила в
+// пакете нет (Р-33): правило 1 — фаза 1, правило 2 — фаза 0.
+func TestPhaseBit(t *testing.T) {
+	a := newPeer(1)
+	b := newBench(t, allowAll(), a)
+	m := startMiddlebox(t, b.srv.addr)
+	tc := startClient(t, m.addr(), a.psk, time.Hour)
+	tc.mustExchange(t, "x")
+	waitFor(t, "правило 1", 2*time.Second, func() bool { _, s, p := tc.state(); return s == 1 && !p })
+	lastPhase := func() uint8 {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		for i := len(m.recorded) - 1; i >= 0; i-- {
+			if h, _ := ParseHeader(m.recorded[i]); h.Type == TypeData {
+				return h.Phase
+			}
+		}
+		return 9
+	}
+	tc.mustExchange(t, "on-rule-1")
+	if p := lastPhase(); p != 1 {
+		t.Fatalf("по правилу 1 фаза %d", p)
+	}
+	tc.ChangeNow()
+	waitFor(t, "правило 2", 2*time.Second, func() bool { _, s, p := tc.state(); return s == 2 && !p })
+	tc.mustExchange(t, "on-rule-2")
+	if p := lastPhase(); p != 0 {
+		t.Fatalf("по правилу 2 фаза %d", p)
+	}
+}
+
+// Пока старое правило ещё принимается, новую смену клиент не предлагает:
+// команда откладывается до конца окна (Р-33).
+func TestChangeDeferredDuringGrace(t *testing.T) {
+	a := newPeer(1)
+	b := newBench(t, allowAll(), a)
+	tc := startClient(t, b.srv.addr, a.psk, time.Hour)
+	tc.mustExchange(t, "x")
+	waitFor(t, "правило 1", 2*time.Second, func() bool { _, s, p := tc.state(); return s == 1 && !p })
+	switched := time.Now()
+	tc.ChangeNow()
+	waitFor(t, "отложенная смена", 2*time.Second, func() bool { return strings.Contains(tc.log.String(), "сменю правило через") })
+	waitFor(t, "правило 2", 3*time.Second, func() bool { _, s, p := tc.state(); return s == 2 && !p })
+	if time.Since(switched) < oldRuleGrace/2 {
+		t.Fatal("смена прошла раньше, чем закончилось окно старого правила")
+	}
+	tc.mustExchange(t, "y")
+}
+
+// Стороны разошлись в номерах правил: сервер отвечает на СМЕНУ СБРОСОМ,
+// клиент начинает новую сессию, обмен продолжается.
+func TestDivergenceReset(t *testing.T) {
+	a := newPeer(1)
+	b := newBench(t, allowAll(), a)
+	tc := startClient(t, b.srv.addr, a.psk, time.Hour)
+	tc.mustExchange(t, "x")
+	waitFor(t, "правило 1", 2*time.Second, func() bool { _, s, p := tc.state(); return s == 1 && !p })
+	time.Sleep(oldRuleGrace + 50*time.Millisecond)
+	oldID, _, _ := tc.state()
+	tc.mu.Lock()
+	tc.s.send.num += 4 // клиент «потерял нить»: следующая СМЕНА будет на №6, а сервер ждёт №2
+	tc.mu.Unlock()
+	tc.ChangeNow()
+	waitFor(t, "новая сессия", 3*time.Second, func() bool { id, _, _ := tc.state(); return id != oldID })
+	if !strings.Contains(b.srv.log.String(), "стороны разошлись") {
+		t.Fatal("сервер не заметил расхождения")
+	}
+	tc.mustExchange(t, "after")
+}
+
+// Сервер перезапущен, а клиент давно сидит на правиле 0 (сервер отказывал в
+// других). Перезапущенный сервер заводит сессию по СМЕНЕ на правило 1, и номера
+// его пакетов начинаются заново — меньше тех, что клиент видел от прежнего
+// сервера. ПРИНЯТО всё равно засчитывается: в нём номер пакета СМЕНЫ (Р-36).
+func TestAcceptAfterServerRestart(t *testing.T) {
+	a := newPeer(1)
+	only0, _ := parseAllow("range random") // разрешено только правило 0
+	b := newBench(t, only0, a)
+	tc := startClient(t, b.srv.addr, a.psk, time.Hour)
+	for i := range 20 { // набираем номера пакетов сервера
+		tc.mustExchange(t, fmt.Sprintf("x%d", i))
+	}
+	waitFor(t, "ОТКАЗ", 3*time.Second, func() bool { return strings.Contains(tc.log.String(), "сервер отказал") })
+	id, send, _ := tc.state()
+	if send != 0 {
+		t.Fatalf("клиент на правиле %d, ожидалось 0", send)
+	}
+
+	addr := b.srv.addr
+	b.srv.stop()
+	conn, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	startServer(t, conn, addrOf(b.echo.conn), b.wgConf, allowAll())
+
+	tc.ChangeNow() // первым до нового сервера дойдёт СМЕНА на правило 1 — она и заведёт сессию
+	waitFor(t, "правило 1 по ПРИНЯТО нового сервера", 3*time.Second, func() bool {
+		id2, s, p := tc.state()
+		return id2 == id && s == 1 && !p
+	})
+	tc.mustExchange(t, "after")
+}
+
+// Повтор старого пакета той фазы, что у нового правила (n−2 и n), с адреса
+// клиента не засчитывается как переход клиента: иначе старое правило перестало
+// бы приниматься, и живые ДАННЫЕ клиента по нему получили бы ложный СБРОС (Р-36).
+func TestOldPhaseReplayDoesNotConfirm(t *testing.T) {
+	a := newPeer(1)
+	b := newBench(t, allowAll(), a)
+	m := startMiddlebox(t, b.srv.addr)
+	tc := startClient(t, m.addr(), a.psk, time.Hour)
+	tc.mustExchange(t, "x") // ДАННЫЕ №1 по правилу 0 (фаза 0), СМЕНА на правило 1
+	waitFor(t, "правило 1", 2*time.Second, func() bool { _, s, p := tc.state(); return s == 1 && !p })
+	time.Sleep(oldRuleGrace + 50*time.Millisecond)
+
+	// Смена на правило 2 (фаза 0), но ни ПРИНЯТО, ни ДАННЫЕ сервера до клиента
+	// не доходят: клиент остаётся на правиле 1 с предложенным 2.
+	m.setDrop(func(toServer bool, h Header) bool { return !toServer })
+	tc.ChangeNow()
+	waitFor(t, "сервер принял правило 2", 2*time.Second, func() bool { return strings.Contains(b.srv.log.String(), "ПРИНЯТО правило №2") })
+
+	// Повтор записанного ДАННЫЕ №1 (фаза 0) с адреса клиента.
+	m.mu.Lock()
+	first, back := m.recorded[0], m.back
+	m.mu.Unlock()
+	back.WriteToUDPAddrPort(first, b.srv.addr)
+	time.Sleep(oldRuleGrace + 100*time.Millisecond)
+
+	m.setDrop(nil)
+	tc.mustExchange(t, "after") // свежие ДАННЫЕ по правилу 1 — сервер их ещё принимает
+	if strings.Contains(b.srv.log.String(), "фаза не подходит") {
+		t.Fatal("повтор старого пакета засчитан как переход, живой клиент получил СБРОС")
+	}
+}
+
+// Ответ на СМЕНУ не длиннее её самой: повтором записанной СМЕНЫ с чужим
+// адресом нельзя получить усиление (Р-36).
+func TestAnswerNotLongerThanChange(t *testing.T) {
+	a := newPeer(1)
+	b := newBench(t, allowAll(), a)
+	k := DeriveKeys(a.psk)
+	sock := listenLocal(t)
+	defer sock.Close()
+	// Самая короткая СМЕНА: мусора ровно 4 байта. Она же начинает сессию.
+	req := SealControl(k.ClientToServer.AEAD, Header{Type: TypeChange, Session: 0x7777, Seq: 1},
+		EncodeRule(1, Rule{HeaderConst, JunkFixed, false}), changeMinJunk, changeMinJunk)
+	buf := make([]byte, maxUDP)
+	for i := range 20 {
+		if i > 0 {
+			// Повтор с новым номером пакета — сервер ответит ПРИНЯТО ещё раз.
+			req = SealControl(k.ClientToServer.AEAD, Header{Type: TypeChange, Session: 0x7777, Seq: uint32(i + 1)},
+				EncodeRule(1, Rule{HeaderConst, JunkFixed, false}), changeMinJunk, changeMinJunk)
+		}
+		sock.WriteToUDPAddrPort(req, b.srv.addr)
+		sock.SetReadDeadline(time.Now().Add(time.Second))
+		n, _, err := sock.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			t.Fatal("нет ответа")
+		}
+		h, _ := ParseHeader(buf[:n])
+		body, err := OpenAEAD(k.ServerToClient.AEAD, buf[:n], nil)
+		if h.Type != TypeAccept || err != nil {
+			t.Fatalf("ответ %v, %v", h.Type, err)
+		}
+		if _, _, echo, _ := DecodeAnswer(body); echo != uint32(i+1) {
+			t.Fatalf("в ПРИНЯТО номер СМЕНЫ %d, ожидалось %d", echo, i+1)
+		}
+		if n > len(req) {
+			t.Fatalf("ПРИНЯТО %d байт длиннее СМЕНЫ %d", n, len(req))
 		}
 	}
 }

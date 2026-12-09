@@ -16,12 +16,14 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 say "версия: $(tshark -v 2>/dev/null | head -1)"
-python3 -I - "$work/heur.pcap" <<-'PY'
+# Наш диссектор загружаем и выключаем (как tshark_plain в common.sh): если он
+# установлен в плагины, иначе подхватил бы подогнанные пакеты на порту 40000.
+python3 -I - "$work/heur.pcap" "$LUA" <<-'PY'
 	import os, struct, subprocess, sys
 	path = sys.argv[1]
 
 	# (описание, первый байт, длина UDP-нагрузки, обнулить ли байты 1-3).
-	# Первый байт пакета obfs — 0x30…0x34, то есть никогда не 1–4 (SPEC, раздел 4);
+	# Первый байт пакета obfs — 0x30–0x34 или 0x38, то есть никогда не 1–4 (SPEC, раздел 4);
 	# здесь видно, что нужно Wireshark, чтобы назвать пакет WireGuard.
 	cases = [
 	    ("тип 1, длина 148, байты 1-3 случайные", 1, 148, False),
@@ -37,7 +39,8 @@ python3 -I - "$work/heur.pcap" <<-'PY'
 	    ("тип 4, длина 200, байты 1-3 случайные", 4, 200, False),
 	    ("тип 0, длина 148, байты 1-3 нули",      0, 148, True),
 	    ("тип 5, длина 148, байты 1-3 нули",      5, 148, True),
-	    ("0x30 (ДАННЫЕ obfs), длина 175",          0x30, 175, False),
+	    ("0x30 (ДАННЫЕ obfs, фаза 0), длина 175",  0x30, 175, False),
+	    ("0x38 (ДАННЫЕ obfs, фаза 1), длина 166",  0x38, 166, False),
 	    ("0x31 (СМЕНА obfs), длина 60",            0x31, 60,  False),
 	]
 
@@ -93,7 +96,8 @@ python3 -I - "$work/heur.pcap" <<-'PY'
 	        f.write(record(host, bytes(m)))
 
 	# Имя протокола может содержать пробел («MPEG TS»), поэтому делим по строкам.
-	out = subprocess.run(["tshark", "-r", path, "-T", "fields", "-e", "_ws.col.protocol"],
+	out = subprocess.run(["tshark", "-X", "lua_script:" + sys.argv[2], "--disable-protocol", "obfs",
+	                      "-r", path, "-T", "fields", "-e", "_ws.col.protocol"],
 	                     capture_output=True, text=True).stdout.splitlines()
 	print("  по одному пакету на разговор:")
 	for (name, *_), proto in zip(cases, out):
@@ -131,7 +135,7 @@ out="$CAPTURES/heuristic.txt"
 mkdir -p "$CAPTURES"
 {
 	echo "Чужие эвристики на случайных данных: $(date '+%F'), $(tshark -v 2>/dev/null | head -1)"
-	python3 -I - "$work" <<-'PY'
+	python3 -I - "$work" "$LUA" <<-'PY'
 		import collections, os, struct, subprocess, sys
 		work = sys.argv[1]
 
@@ -152,7 +156,8 @@ mkdir -p "$CAPTURES"
 		            f.write(struct.pack("<IIII", i // 1000, i % 1000, len(pkt), len(pkt)) + pkt)
 
 		def tally(path):
-		    out = subprocess.run(["tshark", "-r", path, "-T", "fields", "-e", "_ws.col.protocol"],
+		    out = subprocess.run(["tshark", "-X", "lua_script:" + sys.argv[2], "--disable-protocol", "obfs",
+		                          "-r", path, "-T", "fields", "-e", "_ws.col.protocol"],
 		                         capture_output=True, text=True).stdout.splitlines()
 		    return collections.Counter(out)
 

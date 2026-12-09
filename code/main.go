@@ -55,15 +55,24 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// Журнал ключей для Wireshark — только если задан в конфиге (Р-34).
+	kl, err := openKeyLog(cfg.KeyLog)
+	if err != nil {
+		l.Fatalf("журнал ключей: %v", err)
+	}
+	if kl != nil {
+		l.Printf("внимание: пишу ключи сессий в %s — это нужно только для разбора в Wireshark", cfg.KeyLog)
+	}
+
 	if cfg.Mode == "client" {
-		runClient(ctx, cfg, l)
+		runClient(ctx, cfg, kl, l)
 	} else {
-		runServer(ctx, cfg, l)
+		runServer(ctx, cfg, kl, l)
 	}
 	l.Printf("остановлен. %s", l.stats())
 }
 
-func runClient(ctx context.Context, cfg *ProxyConfig, l *logger) {
+func runClient(ctx context.Context, cfg *ProxyConfig, kl *keyLog, l *logger) {
 	listen, err := netip.ParseAddrPort(cfg.Listen)
 	if err != nil {
 		l.Fatalf("неверный listen: %v", err)
@@ -107,7 +116,7 @@ func runClient(ctx context.Context, cfg *ProxyConfig, l *logger) {
 		l.Fatalf("не удалось открыть сокет для связи с сервером: %v", err)
 	}
 
-	c := NewClient(wgConn, srvConn, server, DeriveKeys(peer.PresharedKey), cfg.Rule0, cfg.ChangeInterval, l)
+	c := NewClient(wgConn, srvConn, server, DeriveKeys(peer.PresharedKey), cfg.Rule0, cfg.ChangeInterval, kl, l)
 	l.Printf("старт: WireGuard → %s, сервер %s (локальный адрес %s); ключ обёртки — PresharedKey пира %s; правило 0 = %v; смена правила каждые %v",
 		wgConn.LocalAddr(), server, srvConn.LocalAddr(), shortKey(peer.PublicKey), cfg.Rule0, cfg.ChangeInterval)
 	logMTU(l, server.Addr().Is6())
@@ -130,7 +139,7 @@ func runClient(ctx context.Context, cfg *ProxyConfig, l *logger) {
 	c.Run()
 }
 
-func runServer(ctx context.Context, cfg *ProxyConfig, l *logger) {
+func runServer(ctx context.Context, cfg *ProxyConfig, kl *keyLog, l *logger) {
 	listenAddr, err := resolve(cfg.Listen)
 	if err != nil {
 		l.Fatalf("неверный listen: %v", err)
@@ -157,7 +166,7 @@ func runServer(ctx context.Context, cfg *ProxyConfig, l *logger) {
 	if err != nil {
 		l.Fatalf("не удалось слушать %s: %v", listenAddr, err)
 	}
-	s, err := NewServer(conn, wgAddr, cfg.WireGuardConfig, cfg.Rule0, cfg.Allow, cfg.SessionTimeout, l)
+	s, err := NewServer(conn, wgAddr, cfg.WireGuardConfig, cfg.Rule0, cfg.Allow, cfg.SessionTimeout, kl, l)
 	if err != nil {
 		l.Fatalf("конфигурация WireGuard: %v", err)
 	}
@@ -193,7 +202,7 @@ const (
 // maxTunnelMTU — наибольший MTU интерфейса WireGuard, при котором самый большой
 // пакет вместе с обёрткой помещается в сеть с MTU linkMTU без фрагментации:
 //
-//	заголовок IP + заголовок UDP + обёртка (до 90) + WireGuard (32) + MTU туннеля <= linkMTU
+//	заголовок IP + заголовок UDP + обёртка (до 113) + WireGuard (32) + MTU туннеля <= linkMTU
 func maxTunnelMTU(linkMTU, ipHeader int) int {
 	return linkMTU - ipHeader - udpHeaderLen - MaxOverhead - wgOverhead
 }

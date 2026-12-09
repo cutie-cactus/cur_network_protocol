@@ -1,11 +1,12 @@
 // rules.go — правила упаковки пакета WireGuard: подмена первых 4 байт
 // («смена имени»), мусор («смена размера») и реверс. Стратегии зашиты в код и
 // одинаковы у клиента, сервера и диссектора Wireshark; по сети согласуется
-// только то, какая комбинация действует сейчас (SPEC, раздел 6; Р-22).
+// только то, какая комбинация действует сейчас (SPEC, раздел 6; Р-22). Шифр —
+// не часть правила: под шифром каждый пакет (Р-37).
 //
-// Порядок у отправителя: подмена → реверс → мусор. У приёмника — обратный:
-// мусор отрезается по длине из заголовка, потом снимается реверс, потом
-// восстанавливаются первые 4 байта.
+// Порядок у отправителя: подмена → реверс → мусор → шифрование. У приёмника —
+// обратный: проверка тега и расшифровка, мусор отрезается по длине, потом
+// снимается реверс, потом восстанавливаются первые 4 байта.
 package main
 
 import (
@@ -35,7 +36,7 @@ const (
 	JunkAlign  JunkStrategy = 3 // М3: дополнить пакет до кратного 64
 )
 
-// Rule — правило упаковки: какая подмена, какой мусор и есть ли реверс.
+// Rule — правило упаковки: какая подмена, какой мусор, есть ли реверс.
 type Rule struct {
 	Header  HeaderStrategy
 	Junk    JunkStrategy
@@ -80,25 +81,46 @@ func (r Rule) Valid() bool {
 		r.Junk >= JunkFixed && r.Junk <= JunkAlign
 }
 
-// Encode — 3 байта тела СМЕНЫ, ПРИНЯТО и ОТКАЗА (SPEC, раздел 5).
-func (r Rule) Encode() []byte {
-	rev := byte(0)
-	if r.Reverse {
-		rev = 1
-	}
-	return []byte{byte(r.Header), byte(r.Junk), rev}
+// EncodeRule — тело СМЕНЫ (SPEC, раздел 5): номер правила и его 3 части. Тело
+// служебного пакета под шифром — со стороны не видно ни номера, ни правила (Р-34).
+func EncodeRule(num uint8, r Rule) []byte {
+	return []byte{num, byte(r.Header), byte(r.Junk), b2u(r.Reverse)}
 }
 
-// DecodeRule читает правило из тела служебного пакета.
-func DecodeRule(b []byte) (Rule, error) {
-	if len(b) != ruleBody || b[2] > 1 {
-		return Rule{}, ErrBadRule
+func b2u(b bool) byte {
+	if b {
+		return 1
 	}
-	r := Rule{Header: HeaderStrategy(b[0]), Junk: JunkStrategy(b[1]), Reverse: b[2] == 1}
+	return 0
+}
+
+// EncodeAnswer — тело ПРИНЯТО и ОТКАЗА: номер и правило, как в СМЕНЕ, и номер
+// пакета той СМЕНЫ, на которую отвечаем. По нему клиент узнаёт ответ на свою
+// СМЕНУ, не полагаясь на то, что номера пакетов сервера только растут, — как
+// номер подтверждения в TCP (Р-36).
+func EncodeAnswer(num uint8, r Rule, changeSeq uint32) []byte {
+	return binary.BigEndian.AppendUint32(EncodeRule(num, r), changeSeq)
+}
+
+// DecodeAnswer читает тело ПРИНЯТО или ОТКАЗА.
+func DecodeAnswer(b []byte) (num uint8, r Rule, changeSeq uint32, err error) {
+	if len(b) != answerBody {
+		return 0, Rule{}, 0, ErrBadRule
+	}
+	num, r, err = DecodeRule(b[:ruleBody])
+	return num, r, binary.BigEndian.Uint32(b[ruleBody:]), err
+}
+
+// DecodeRule читает номер и правило из тела СМЕНЫ.
+func DecodeRule(b []byte) (uint8, Rule, error) {
+	if len(b) != ruleBody || b[3] > 1 {
+		return 0, Rule{}, ErrBadRule
+	}
+	r := Rule{Header: HeaderStrategy(b[1]), Junk: JunkStrategy(b[2]), Reverse: b[3] == 1}
 	if !r.Valid() {
-		return Rule{}, ErrBadRule
+		return 0, Rule{}, ErrBadRule
 	}
-	return r, nil
+	return b[0], r, nil
 }
 
 // Слова, которыми стратегии записываются в конфиге и в логах.
@@ -110,19 +132,26 @@ var (
 // String — запись правила словами, как в конфиге: «range align reverse».
 // Рядом в скобках — короткая запись из документации: «З2 М3 Р».
 func (r Rule) String() string {
-	s := headerNames[r.Header] + " " + junkNames[r.Junk]
 	short := fmt.Sprintf("З%d М%d ", r.Header, r.Junk)
 	if r.Reverse {
-		s += " reverse"
 		short += "Р"
 	} else {
 		short += "−"
 	}
-	return s + " (" + short + ")"
+	return r.Words() + " (" + short + ")"
 }
 
-// ParseRule разбирает правило из конфига: два или три слова — стратегия
-// подмены, стратегия мусора и, если нужен реверс, слово reverse.
+// Words — правило словами, как в конфиге и в журнале ключей: «range align reverse».
+func (r Rule) Words() string {
+	s := headerNames[r.Header] + " " + junkNames[r.Junk]
+	if r.Reverse {
+		s += " reverse"
+	}
+	return s
+}
+
+// ParseRule разбирает правило из конфига: стратегия подмены, стратегия мусора
+// и, если нужен, reverse.
 func ParseRule(s string) (Rule, error) {
 	words := strings.Fields(s)
 	if len(words) < 2 || len(words) > 3 {
@@ -139,11 +168,12 @@ func ParseRule(s string) (Rule, error) {
 			r.Junk = j
 		}
 	}
-	if len(words) == 3 {
-		if words[2] != "reverse" {
-			return Rule{}, fmt.Errorf("правило %q: третьим словом может быть только reverse", s)
-		}
-		r.Reverse = true
+	rest := words[2:]
+	if len(rest) > 0 && rest[0] == "reverse" {
+		r.Reverse, rest = true, rest[1:]
+	}
+	if len(rest) > 0 {
+		return Rule{}, fmt.Errorf("правило %q: после стратегий может быть только reverse", s)
 	}
 	if !r.Valid() {
 		return Rule{}, fmt.Errorf("правило %q: подмена — const, range или mask; мусор — fixed, random или align", s)
@@ -151,7 +181,7 @@ func ParseRule(s string) (Rule, error) {
 	return r, nil
 }
 
-// AllRules — все 18 комбинаций. Из них клиент выбирает новое правило.
+// AllRules — все 18 комбинаций (3 × 3 × 2). Из них клиент выбирает новое правило.
 func AllRules() []Rule {
 	var rules []Rule
 	for h := HeaderConst; h <= HeaderMask; h++ {
@@ -181,8 +211,8 @@ func (r Rule) JunkLen(t uint8, wgLen int) int {
 	case JunkRandom:
 		return mrand.IntN(MaxJunk + 1) // равномерно, без перекоса
 	default: // JunkAlign
-		// Длина пакета на проводе N = 27 + L + J должна стать кратной 64.
-		return (junkAlign - (FixedOverhead+wgLen)%junkAlign) % junkAlign
+		// Длина пакета на проводе N = 50 + L + J должна стать кратной 64.
+		return (junkAlign - (Overhead+wgLen)%junkAlign) % junkAlign
 	}
 }
 
@@ -230,7 +260,7 @@ func (r Rule) restoreType(v uint32, seq uint32) (uint8, error) {
 
 // Pack — шаги 1 и 2 у отправителя: пишет в body (длина = длине пакета
 // WireGuard) пакет wg с подменённым началом и, если надо, перевёрнутый.
-// Мусор добавляет Seal (protocol.go).
+// Мусор добавляет SealAEAD (protocol.go).
 func (r Rule) Pack(body, wg []byte, seq uint32) {
 	copy(body, wg)
 	binary.BigEndian.PutUint32(body[:4], r.replaceHeader(wg[0], seq))
@@ -260,7 +290,7 @@ func (r Rule) Unpack(body []byte, seq uint32) ([]byte, error) {
 // второй с предпоследним и так далее до середины. Чтобы было быстрее, крайние
 // куски берутся по 8 байт: кусок с начала, перевёрнутый (bits.ReverseBytes64),
 // встаёт в конец, а кусок с конца — в начало. Так шагов в 8 раз меньше; по
-// одному байту реверс большого пакета стоил столько же, сколько весь HMAC.
+// одному байту реверс большого пакета стоил столько же, сколько шифрование.
 // Остаток в середине (меньше 16 байт) переворачивается по байту.
 func reverse(b []byte) {
 	i, j := 0, len(b) // переворачиваем окно b[i:j]
@@ -277,15 +307,33 @@ func reverse(b []byte) {
 }
 
 // SealData собирает пакет ДАННЫЕ: пакет WireGuard wg, упакованный правилом
-// rule с номером h.Rule. Длину мусора выбирает стратегия мусора.
-func SealData(key *MACKey, h Header, rule Rule, wg []byte) ([]byte, error) {
+// rule и зашифрованный; phase — фаза правила (чётность его номера, Р-33). Длину
+// мусора выбирает стратегия мусора.
+func SealData(k DirKeys, h Header, phase uint8, rule Rule, wg []byte) ([]byte, error) {
 	t, err := wgType(wg)
 	if err != nil {
 		return nil, err
 	}
-	h.Type = TypeData
-	h.JunkLen = uint8(rule.JunkLen(t, len(wg)))
-	return Seal(key, h, len(wg), func(body []byte) { rule.Pack(body, wg, h.Seq) }), nil
+	h.Type, h.Phase = TypeData, phase
+	return SealAEAD(k.AEAD, h, len(wg), rule.JunkLen(t, len(wg)), func(body []byte) { rule.Pack(body, wg, h.Seq) }), nil
+}
+
+// OpenData проверяет тег и расшифровывает пакет ДАННЫЕ, потом распаковывает
+// его правилом rule. Расшифровка — в scratch (см. OpenAEAD).
+func OpenData(k DirKeys, h Header, rule Rule, pkt, scratch []byte) ([]byte, error) {
+	body, err := OpenAEAD(k.AEAD, pkt, scratch)
+	if err != nil {
+		return nil, err
+	}
+	return rule.Unpack(body, h.Seq)
+}
+
+// Authentic — подлинный ли пакет, когда правило неизвестно (сессия незнакома
+// серверу, SPEC 7.1, или стороны разошлись): шифр от правила не зависит, так
+// что достаточно проверить тег. Пакет не портит: расшифровка идёт в scratch.
+func Authentic(k DirKeys, pkt, scratch []byte) bool {
+	_, err := OpenAEAD(k.AEAD, pkt, scratch)
+	return err == nil
 }
 
 // allowSet — какие стратегии разрешает сервер (параметр allow, SPEC, 7.3).
@@ -335,8 +383,8 @@ func parseAllow(s string) (allowSet, error) {
 	return a, nil
 }
 
-// Allows — разрешено ли правило. Правило без реверса разрешено всегда, если
-// разрешены его стратегии; с реверсом — только если разрешён и реверс.
+// Allows — разрешено ли правило. Правило без реверса разрешено, если разрешены
+// его стратегии; с реверсом — только если разрешён и он.
 func (a allowSet) Allows(r Rule) bool {
 	return a.header[r.Header] && a.junk[r.Junk] && (!r.Reverse || a.reverse)
 }

@@ -1,10 +1,10 @@
-// protocol_test.go — тесты формата пакета, ключей и правил (SPEC, разделы 3–6, 10).
+// protocol_test.go — тесты формата пакета, ключей, шифра и правил
+// (SPEC, разделы 3–6, 10).
 package main
 
 import (
 	"bytes"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/hex"
 	"testing"
 )
@@ -32,43 +32,52 @@ func wgPacket(t uint8, size int) []byte {
 var wgSizes = []struct {
 	t    uint8
 	size int
-}{{1, 148}, {2, 92}, {3, 64}, {4, 32}, {4, 128}, {4, 1382}}
+}{{1, 148}, {2, 92}, {3, 64}, {4, 32}, {4, 128}, {4, 1359}}
 
 func TestHeaderRoundTrip(t *testing.T) {
 	keys := DeriveKeys(testPSK())
-	for typ := TypeData; typ <= TypeReset; typ++ {
-		h := Header{Type: typ, Rule: 7, Session: 0xDEADBEEF, Seq: 0x01020304}
-		pkt := SealControl(keys.ClientToServer, h, []byte{1, 2, 3})
+	// Служебные пакеты — под шифром; заголовок открыт и защищён тегом.
+	for typ := TypeChange; typ <= TypeReset; typ++ {
+		h := Header{Type: typ, Session: 0xDEADBEEF, Seq: 0x01020304}
+		pkt := SealControl(keys.ClientToServer.AEAD, h, []byte{1, 2, 3, 4}, 0, MaxJunk)
 		got, err := ParseHeader(pkt)
 		if err != nil {
 			t.Fatalf("%v: %v", typ, err)
 		}
-		h.JunkLen = got.JunkLen // её выбрал SealControl
-		if got != h {
+		if got.Type != typ || got.Session != h.Session || got.Seq != h.Seq || got.Phase != 0 {
 			t.Fatalf("заголовок %+v, а записывали %+v", got, h)
 		}
-		if got.JunkLen > MaxJunk {
-			t.Fatalf("мусора %d > %d", got.JunkLen, MaxJunk)
+		body, err := OpenAEAD(keys.ClientToServer.AEAD, pkt, nil)
+		if err != nil || !bytes.Equal(body, []byte{1, 2, 3, 4}) {
+			t.Fatalf("%v: тело %x, ошибка %v", typ, body, err)
 		}
-		if !bytes.Equal(Body(pkt, got), []byte{1, 2, 3}) {
-			t.Fatalf("тело %x", Body(pkt, got))
-		}
-		// Первый байт — 0x30…0x34: никогда не 1–4, эвристика WireGuard не сработает.
-		if pkt[0] < 0x30 || pkt[0] > 0x34 {
+		// Первый байт — 0x31…0x34: никогда не 1–4, эвристика WireGuard не сработает.
+		if pkt[0] != 0x30|byte(typ) {
 			t.Fatalf("первый байт %#x", pkt[0])
+		}
+	}
+	// ДАННЫЕ: бит фазы.
+	for phase := uint8(0); phase <= 1; phase++ {
+		pkt, err := SealData(keys.ServerToClient, Header{Session: 7, Seq: 9}, phase, Rule{HeaderConst, JunkFixed, false}, wgPacket(4, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := ParseHeader(pkt)
+		if err != nil || h.Type != TypeData || h.Phase != phase || pkt[0] != 0x30|phase<<3 {
+			t.Fatalf("фаза %d: заголовок %+v, байт %#x, %v", phase, h, pkt[0], err)
 		}
 	}
 }
 
 func TestParseHeaderRejects(t *testing.T) {
 	keys := DeriveKeys(testPSK())
-	good := SealControl(keys.ClientToServer, Header{Type: TypeChange, Rule: 1}, []byte{1, 1, 0})
+	good := SealControl(keys.ClientToServer.AEAD, Header{Type: TypeChange, Seq: 1}, []byte{1, 1, 1, 0}, 0, 0)
 	cases := map[string][]byte{
-		"короткий":        good[:FixedOverhead-1],
-		"версия 2":        append([]byte{0x20}, good[1:]...),
-		"тип 5":           append([]byte{0x35}, good[1:]...),
-		"заголовок WG":    append([]byte{0x01, 0, 0, 0}, good[4:]...),
-		"мусор не влезет": append(append([]byte{}, good[:10]...), append([]byte{255}, good[11:]...)...),
+		"короткий":            good[:Overhead-1],
+		"старшие биты 0010":   append([]byte{0x21}, good[1:]...),
+		"тип 5":               append([]byte{0x35}, good[1:]...),
+		"фаза у служебного":   append([]byte{0x39}, good[1:]...),
+		"заголовок WireGuard": append([]byte{0x01, 0, 0, 0}, good[4:]...),
 	}
 	for name, pkt := range cases {
 		if _, err := ParseHeader(pkt); err == nil {
@@ -77,44 +86,73 @@ func TestParseHeaderRejects(t *testing.T) {
 	}
 }
 
-// Любой изменённый байт — тег не сходится.
+// Любой изменённый байт — проверка не проходит (тег Poly1305; заголовок
+// защищён как дополнительные данные).
 func TestTagDetectsTampering(t *testing.T) {
 	keys := DeriveKeys(testPSK())
-	pkt, err := SealData(keys.ClientToServer, Header{Rule: 1, Session: 5, Seq: 9}, Rule{HeaderRange, JunkRandom, true}, wgPacket(1, 148))
+	rule := Rule{HeaderRange, JunkRandom, true}
+	pkt, err := SealData(keys.ClientToServer, Header{Session: 5, Seq: 9}, 1, rule, wgPacket(1, 148))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !Verify(keys.ClientToServer, pkt) {
-		t.Fatal("свой пакет не прошёл проверку")
+	h, _ := ParseHeader(pkt)
+	if _, err := OpenData(keys.ClientToServer, h, rule, pkt, nil); err != nil {
+		t.Fatalf("свой пакет не открылся: %v", err)
 	}
 	for i := range pkt {
 		bad := bytes.Clone(pkt)
 		bad[i] ^= 0x01
-		if Verify(keys.ClientToServer, bad) {
-			t.Fatalf("изменён байт %d — тег всё равно сошёлся", i)
+		hb, err := ParseHeader(bad)
+		if err != nil {
+			continue // испорчен первый байт — пакет даже не разобран
+		}
+		if _, err := OpenData(keys.ClientToServer, hb, rule, bad, nil); err == nil {
+			t.Fatalf("изменён байт %d — пакет всё равно принят", i)
 		}
 	}
 }
 
-// Ключи направлений разные: пакет клиента, отражённый обратно клиенту,
-// не проходит проверку ключом сервера. Чужой PSK — тоже не проходит.
+// Ключи направлений разные: пакет клиента не проходит проверку ключом
+// сервера («отражение»), чужой PSK — тоже.
 func TestKeysDirectionsAndOtherPSK(t *testing.T) {
 	keys := DeriveKeys(testPSK())
 	if bytes.Equal(keys.ClientToServer.raw, keys.ServerToClient.raw) {
 		t.Fatal("ключи направлений совпали")
 	}
-	pkt := SealControl(keys.ClientToServer, Header{Type: TypeChange, Rule: 1}, []byte{1, 1, 0})
-	if Verify(keys.ServerToClient, pkt) {
-		t.Fatal("пакет клиента прошёл проверку ключом сервера")
-	}
 	other := DeriveKeys(bytes.Repeat([]byte{0x55}, KeySize))
-	if Verify(other.ClientToServer, pkt) {
+	pkt, _ := SealData(keys.ClientToServer, Header{Session: 1, Seq: 1}, 0, Rule{HeaderConst, JunkFixed, false}, wgPacket(1, 148))
+	if Authentic(keys.ServerToClient, pkt, nil) || Authentic(other.ClientToServer, pkt, nil) {
 		t.Fatal("пакет прошёл проверку чужим ключом")
+	}
+	if !Authentic(keys.ClientToServer, pkt, nil) {
+		t.Fatal("свой пакет не прошёл проверку")
+	}
+}
+
+// Снаружи пакет — заголовок и случайные байты: ни подменённого начала пакета
+// WireGuard, ни мусора, ни его длины. Два пакета с одним и тем же содержимым
+// на проводе разные (случайный nonce).
+func TestCipherHidesBody(t *testing.T) {
+	keys := DeriveKeys(testPSK())
+	rule := Rule{HeaderConst, JunkFixed, false}
+	wg := wgPacket(1, 148)
+	a, _ := SealData(keys.ClientToServer, Header{Session: 1, Seq: 1}, 0, rule, wg)
+	b, _ := SealData(keys.ClientToServer, Header{Session: 1, Seq: 1}, 0, rule, wg)
+	if len(a) != Overhead+148+fixedJunk[1] {
+		t.Fatalf("длина %d", len(a))
+	}
+	if bytes.Equal(a[HeaderSize:], b[HeaderSize:]) {
+		t.Fatal("одинаковое содержимое дало одинаковые байты на проводе")
+	}
+	// З1 заменяет «01 00 00 00» постоянным 9E3D52A7 — под шифром его не видно.
+	if bytes.Contains(a, []byte{0x9E, 0x3D, 0x52, 0xA7}) || bytes.Contains(a, wg[4:20]) {
+		t.Fatal("в пакете видно содержимое тела")
 	}
 }
 
 // Все 18 правил на всех видах сообщений WireGuard: распаковка возвращает
-// исходный пакет байт в байт, мусор — по своей стратегии.
+// исходный пакет байт в байт, мусор — по своей стратегии, первые 4 байта
+// под шифром уже подменены.
 func TestAllRulesRoundTrip(t *testing.T) {
 	keys := DeriveKeys(testPSK())
 	rules := AllRules()
@@ -125,26 +163,29 @@ func TestAllRulesRoundTrip(t *testing.T) {
 		for _, w := range wgSizes {
 			for _, seq := range []uint32{1, 2, 3, 1 << 24, 0xFFFFFFFF} {
 				wg := wgPacket(w.t, w.size)
-				pkt, err := SealData(keys.ServerToClient, Header{Rule: 3, Session: 42, Seq: seq}, rule, wg)
+				pkt, err := SealData(keys.ServerToClient, Header{Session: 42, Seq: seq}, 1, rule, wg)
 				if err != nil {
 					t.Fatalf("%v: %v", rule, err)
 				}
 				h, err := ParseHeader(pkt)
-				if err != nil || !Verify(keys.ServerToClient, pkt) {
-					t.Fatalf("%v: пакет не разобран: %v", rule, err)
+				if err != nil {
+					t.Fatalf("%v: заголовок не разобран: %v", rule, err)
 				}
 				// Мусор по стратегии (SPEC, 6.2).
-				j := int(h.JunkLen)
+				j := len(pkt) - Overhead - w.size
 				switch {
-				case j > MaxJunk:
+				case j < 0 || j > MaxJunk:
 					t.Fatalf("%v: мусора %d", rule, j)
 				case rule.Junk == JunkFixed && j != fixedJunk[w.t]:
 					t.Fatalf("%v: М1 для типа %d дал %d", rule, w.t, j)
 				case rule.Junk == JunkAlign && len(pkt)%64 != 0:
 					t.Fatalf("%v: М3 дал длину %d, не кратную 64", rule, len(pkt))
 				}
-				// Подменённое начало тела не равно исходному заголовку WireGuard.
-				body := Body(pkt, h)
+				// Под шифром начало тела уже не исходный заголовок WireGuard.
+				body, err := OpenAEAD(keys.ServerToClient.AEAD, pkt, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
 				start := body[:4]
 				if rule.Reverse {
 					start = []byte{body[len(body)-1], body[len(body)-2], body[len(body)-3], body[len(body)-4]}
@@ -152,9 +193,9 @@ func TestAllRulesRoundTrip(t *testing.T) {
 				if bytes.Equal(start, wg[:4]) {
 					t.Fatalf("%v, №%d: первые 4 байта не подменены: %x", rule, seq, start)
 				}
-				got, err := rule.Unpack(body, h.Seq)
+				got, err := OpenData(keys.ServerToClient, h, rule, pkt, nil)
 				if err != nil || !bytes.Equal(got, wg) {
-					t.Fatalf("%v, тип %d, %d байт, №%d: распаковано %v (ошибка %v)", rule, w.t, w.size, seq, len(got), err)
+					t.Fatalf("%v, тип %d, %d байт, №%d: распаковано %d байт (ошибка %v)", rule, w.t, w.size, seq, len(got), err)
 				}
 			}
 		}
@@ -209,17 +250,27 @@ func TestRestoreRejects(t *testing.T) {
 		}
 	}
 	// Не пакет WireGuard отправитель не упаковывает.
-	if _, err := SealData(DeriveKeys(testPSK()).ClientToServer, Header{}, Rule{HeaderConst, JunkFixed, false}, []byte{4, 0, 0, 1, 9, 9}); err == nil {
+	if _, err := SealData(DeriveKeys(testPSK()).ClientToServer, Header{}, 0, Rule{HeaderConst, JunkFixed, false}, []byte{4, 0, 0, 1, 9, 9}); err == nil {
 		t.Error("упакован пакет с ненулевым байтом 3")
 	}
 }
 
 func TestParseRuleAndAllow(t *testing.T) {
-	r, err := ParseRule("range align reverse")
-	if err != nil || r != (Rule{HeaderRange, JunkAlign, true}) {
-		t.Fatalf("%v %v", r, err)
+	cases := map[string]Rule{
+		"range align reverse": {HeaderRange, JunkAlign, true},
+		"mask fixed":          {HeaderMask, JunkFixed, false},
+		"const random":        {HeaderConst, JunkRandom, false},
 	}
-	for _, bad := range []string{"", "range", "range xxx", "zzz align", "range align back", "a b c d"} {
+	for text, want := range cases {
+		if r, err := ParseRule(text); err != nil || r != want {
+			t.Fatalf("%q: %v %v", text, r, err)
+		}
+		if want.Words() != text {
+			t.Fatalf("Words: %q, ожидалось %q", want.Words(), text)
+		}
+	}
+	// cipher — больше не часть правила: шифр у всех пакетов (Р-37).
+	for _, bad := range []string{"", "range", "range xxx", "zzz align", "range align back", "range align cipher", "range align reverse cipher", "a b c d"} {
 		if _, err := ParseRule(bad); err == nil {
 			t.Errorf("%q принято", bad)
 		}
@@ -228,17 +279,21 @@ func TestParseRuleAndAllow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !a.Allows(Rule{HeaderConst, JunkRandom, false}) || a.Allows(Rule{HeaderConst, JunkRandom, true}) || a.Allows(Rule{HeaderMask, JunkFixed, false}) {
+	if !a.Allows(Rule{HeaderConst, JunkRandom, false}) || a.Allows(Rule{HeaderConst, JunkRandom, true}) ||
+		a.Allows(Rule{HeaderMask, JunkFixed, false}) {
 		t.Fatal("allow работает неверно")
 	}
 	if _, err := parseAllow("reverse"); err == nil {
 		t.Error("allow без стратегий принят")
 	}
-	if b, err := DecodeRule([]byte{2, 3, 1}); err != nil || b != (Rule{HeaderRange, JunkAlign, true}) {
-		t.Fatalf("DecodeRule: %v %v", b, err)
+	if _, err := parseAllow("const fixed cipher"); err == nil {
+		t.Error("allow со словом cipher принят")
 	}
-	for _, bad := range [][]byte{{0, 1, 0}, {1, 4, 0}, {1, 1, 2}, {1, 1}} {
-		if _, err := DecodeRule(bad); err == nil {
+	if n, r, err := DecodeRule([]byte{7, 2, 3, 1}); err != nil || n != 7 || r != (Rule{HeaderRange, JunkAlign, true}) {
+		t.Fatalf("DecodeRule: %d %v %v", n, r, err)
+	}
+	for _, bad := range [][]byte{{1, 0, 1, 0}, {1, 1, 4, 0}, {1, 1, 1, 2}, {1, 1, 1}, {1, 1, 1, 0, 0}} {
+		if _, _, err := DecodeRule(bad); err == nil {
 			t.Errorf("DecodeRule(%v) принято", bad)
 		}
 	}
@@ -247,71 +302,79 @@ func TestParseRuleAndAllow(t *testing.T) {
 // Контрольный пример из SPEC.md, раздел 10. Те же байты получает независимая
 // реализация scripts/spec-vector.py.
 const (
-	specVectorKcs  = "6e1c899f0a878f22410ad572b583cd68879caa8612e4373348c7a8866f7c8346"
-	specVectorWire = "300101020304000000010cabaaa9a8a7a6a5a4a3a2a1a0b179379aeeeeeeeeeeeeeeeeeeeeeeee6c09accc3464bbd584affe2204597cf2"
+	specVectorAeadCS = "32e34a06a0db73168e93ec24905428427309a86087d8f429ed1dacb1dd626f55"
+	specVectorData   = "380102030400000001404142434445464748494a4b4c4d4e4f5051525354555657202977cd1891f8c490787f5c5a808f191215da854ad4d7c8ac83258c29c6471a0c60980353f99a6a541cb35f70"
+	specVectorChange = "310102030400000002404142434445464748494a4b4c4d4e4f50515253545556572c80df67b0447faadb8f5ab926018ede4c3ca129cc"
 )
 
 func TestSpecVector(t *testing.T) {
-	saved := junkFill
-	junkFill = func(b []byte) { // в примере мусор известный: ee × 12
-		for i := range b {
-			b[i] = 0xee
+	savedNonce := nonceFill
+	nonceFill = func(b []byte) { // в примере nonce известный: 40 41 … 57
+		for i := range NonceSize {
+			b[i] = byte(0x40 + i)
 		}
 	}
-	defer func() { junkFill = saved }()
+	defer func() { nonceFill = savedNonce }()
 
 	psk, _ := base64.StdEncoding.DecodeString("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
 	keys := DeriveKeys(psk)
+	k := keys.ClientToServer
+
+	// 1. ДАННЫЕ по правилу №1 = З3 М1 Р (фаза 1).
 	wg, _ := hex.DecodeString("04000000a0a1a2a3a4a5a6a7a8a9aaab")
 	rule := Rule{HeaderMask, JunkFixed, true}
-	pkt, err := SealData(keys.ClientToServer, Header{Rule: 1, Session: 0x01020304, Seq: 1}, rule, wg)
+	data, err := SealData(k, Header{Session: 0x01020304, Seq: 1}, 1, rule, wg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("K_cs = %x", keys.ClientToServer.raw)
-	t.Logf("пакет = %x", pkt)
-	if hex.EncodeToString(keys.ClientToServer.raw) != specVectorKcs || hex.EncodeToString(pkt) != specVectorWire {
+	// 2. СМЕНА: предлагается правило №2 = З2 М3 −, мусора 0 байт (в жизни у
+	// СМЕНЫ мусора не меньше 4; для примера — без мусора).
+	change := SealControl(k.AEAD, Header{Type: TypeChange, Session: 0x01020304, Seq: 2}, EncodeRule(2, Rule{HeaderRange, JunkAlign, false}), 0, 0)
+
+	t.Logf("K_aead_cs = %x", k.raw)
+	t.Logf("ДАННЫЕ = %x", data)
+	t.Logf("СМЕНА  = %x", change)
+	if hex.EncodeToString(k.raw) != specVectorAeadCS ||
+		hex.EncodeToString(data) != specVectorData || hex.EncodeToString(change) != specVectorChange {
 		t.Fatal("контрольный пример не совпал со SPEC.md")
 	}
-	// И обратно: разбор возвращает исходный пакет WireGuard.
-	h, _ := ParseHeader(pkt)
-	got, err := rule.Unpack(Body(pkt, h), h.Seq)
-	if err != nil || !bytes.Equal(got, wg) {
-		t.Fatal("контрольный пример не распаковался")
+	// И обратно.
+	h, _ := ParseHeader(data)
+	if got, err := OpenData(k, h, rule, data, nil); err != nil || !bytes.Equal(got, wg) {
+		t.Fatal("ДАННЫЕ контрольного примера не распаковались")
 	}
-	// Маска для №1: 1 × 0x9E3779B1.
-	if m := uint32(1) * maskMultiplier; binary.BigEndian.Uint32([]byte{0x9e, 0x37, 0x79, 0xb1}) != m {
-		t.Fatal("маска")
+	body, err := OpenAEAD(k.AEAD, change, nil)
+	if err != nil {
+		t.Fatal("СМЕНА контрольного примера не открылась")
+	}
+	if n, r, err := DecodeRule(body); err != nil || n != 2 || r != (Rule{HeaderRange, JunkAlign, false}) {
+		t.Fatalf("тело СМЕНЫ: %d %v %v", n, r, err)
 	}
 }
 
-// Сколько стоит обработка одного большого пакета (1382 байта — самый большой
-// пакет WireGuard при MTU 1350) правилом с реверсом — самым дорогим.
+// Сколько стоит обработка одного большого пакета (1359 байт — самый большой
+// пакет WireGuard при MTU 1327) самым дорогим правилом — с реверсом.
 // Запуск: go test -run XXX -bench . -benchmem
 func BenchmarkSealData(b *testing.B) {
 	keys := DeriveKeys(testPSK())
-	wg := wgPacket(4, 1382)
+	wg := wgPacket(4, 1359)
 	rule := Rule{HeaderRange, JunkRandom, true}
 	b.SetBytes(int64(len(wg)))
 	for i := 0; i < b.N; i++ {
-		SealData(keys.ClientToServer, Header{Rule: 1, Session: 1, Seq: uint32(i + 1)}, rule, wg)
+		SealData(keys.ClientToServer, Header{Session: 1, Seq: uint32(i + 1)}, 1, rule, wg)
 	}
 }
 
-// Проверка тега и распаковка — то, что делает получатель.
+// Проверка подлинности, расшифровка и распаковка — то, что делает получатель.
 func BenchmarkOpenData(b *testing.B) {
 	keys := DeriveKeys(testPSK())
 	rule := Rule{HeaderRange, JunkRandom, true}
-	pkt, _ := SealData(keys.ClientToServer, Header{Rule: 1, Session: 1, Seq: 1}, rule, wgPacket(4, 1382))
-	buf := make([]byte, len(pkt))
-	b.SetBytes(1382)
+	pkt, _ := SealData(keys.ClientToServer, Header{Session: 1, Seq: 1}, 1, rule, wgPacket(4, 1359))
+	scratch := make([]byte, maxUDP)
+	b.SetBytes(1359)
 	for i := 0; i < b.N; i++ {
-		copy(buf, pkt) // Unpack работает на месте — каждый раз берём исходный пакет
-		h, _ := ParseHeader(buf)
-		if !Verify(keys.ClientToServer, buf) {
-			b.Fatal("тег не сошёлся")
-		}
-		if _, err := rule.Unpack(Body(buf, h), h.Seq); err != nil {
+		h, _ := ParseHeader(pkt)
+		if _, err := OpenData(keys.ClientToServer, h, rule, pkt, scratch); err != nil {
 			b.Fatal(err)
 		}
 	}
